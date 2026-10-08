@@ -561,7 +561,5 @@ int wmain(int argc, wchar_t** argv) {
     LocalFree(argv);
 #endif
     
-    // 清理并退出
-    logt::shutdown();
     return result;
 }

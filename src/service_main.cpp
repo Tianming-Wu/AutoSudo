@@ -908,7 +908,6 @@ VOID WINAPI ServiceMain(DWORD argc, LPTSTR* argv) {
         logt.error() << "CreateEvent failed";
         serviceStatus.dwCurrentState = SERVICE_STOPPED;
         SetServiceStatus(serviceStatusHandle, &serviceStatus);
-        logt::shutdown();
         return;
     }
     
@@ -934,7 +933,6 @@ VOID WINAPI ServiceMain(DWORD argc, LPTSTR* argv) {
     SetServiceStatus(serviceStatusHandle, &serviceStatus);
     
     logt.debug() << "Service stopped";
-    logt::shutdown();
 }
 
 
@@ -965,7 +963,6 @@ int wmain(int argc, wchar_t** argv) {
         MainServiceLoop();
         CloseHandle(serviceStopEvent);
         
-        logt::shutdown();
         return 0;
     } else {
         // 常规服务模式
@@ -990,7 +987,6 @@ int wmain(int argc, wchar_t** argv) {
             logt::addfile(platform::executable_dir()/"autosudo_service_error.log", true);
             logt.error() << "StartServiceCtrlDispatcher failed: " << platform::windows::TranslateLastError();
 
-            logt::shutdown();
             return 1;
         }
     }

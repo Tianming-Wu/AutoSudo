@@ -38,7 +38,7 @@ constexpr char kEntropy[] = "AutoSudo/rules.db/v1";
 // release service can still read a key a debug run created.
 constexpr const wchar_t* kKeyFileSddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)";
 
-std::string lastError()
+inline std::string lastError()
 {
     return platform::windows::TranslateLastError();
 }
