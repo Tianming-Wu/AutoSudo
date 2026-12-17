@@ -28,7 +28,6 @@ void list::load()
         std::ofstream ofs(filePath);
         if(!ofs.is_open() || ofs.bad()) {
             logt.fatal() << "Unable to create allow list at: " << filePath;
-            logt::shutdown();
             exit(1);
         }
         ofs.close();

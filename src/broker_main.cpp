@@ -49,7 +49,6 @@ int main(int argc, char** argv) {
 
     auto result = broker.Run();
     
-    logt::shutdown();
     return result;
 }
 

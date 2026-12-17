@@ -50,7 +50,6 @@
 
 #include <SharedCppLib2/bytearray.hpp>
 #include <SharedCppLib2/json.hpp>
-#include <SharedCppLib2/logt.hpp>
 #include <SharedCppLib2/string.hpp>
 
 #include <fstream>
@@ -437,10 +436,6 @@ bool debugChannelOnly()
 
 int wmain(int argc, wchar_t** argv)
 {
-    // The SDK logs while it works, and the logging system has to be closed before the process
-    // leaves, whichever way this returns. The guard is here so every return below is covered.
-    logt_guard guard;
-
     if (!debugChannelOnly()) {
         return fail("this tool only talks to the debug channel, and this build is pointed elsewhere");
     }
