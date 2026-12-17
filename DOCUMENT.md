@@ -17,8 +17,6 @@ AutoSudo --system notepad.exe # Run notepad.exe with system privileges
 AutoSudo --user powershell.exe # Run powershell.exe with user privileges
 
 AutoSudo cmd.exe # Default permission level is admin.
-
-AutoSudo --delete cmd.exe   # Remove cmd.exe from the allow list
 ```
 
 Check [AutoSudoW](#AutoSudoW) for usage in non-command-line environments.
@@ -38,37 +36,14 @@ An exception is when the program is passed in by full path with quotes. In this 
 
 The process is then started within the **same** context as the scope AutoSudo is ran with. The "context" includes the running path, and the environment variables.
 
-The authenticated level is restrictive "downwards". If an executable does not have an entry in the .authlist file, or the requested permission level is higher than that is approved in the .authlist file, the service will pop up a confirmation dialog to ask the user whether to allow this request.
+The service evaluates each request against the rules in `rules.db`. If a request needs confirmation, your decision applies only to that request. Use AutoSudoGUI to manage persistent rules.
 
-If user allowed the request, the service will update the .authlist to allow this executable to be launched with the requested or lower permission level in the future without asking for confirmation. If user denied the request, the service will not update the .authlist, and the request will be rejected.
-
-The program verifies the hash of the executable to prevent it being modified after being approved. If the hash does not match, the service will ask user to confirm again. This happens when the executable is updated.
-
-It is also possible to delete a specific entry. There is currently no way to downscale the permission level, so you should delete it and then add it again with the desired permission level. When deleting, specify the executable the same way as when executing, and full path is used to match. If the executable does not exist in the filesystem anymore, you have to use the full path, otherwise the match will always fail.
-
+A full-path rule matches the path even if the file changes. A SHA-256 rule checks file contents. After an update, the new executable may no longer match that rule.
 
 In current version of AutoSudo (Command Line Version), the started process is automatically forwarded to the current terminal. It works like sudo.
 
-
-There isn't a way to approve a single request without automatically approving future requests. And it is also not planned. If you do need this feature, check sudo on Windows 11. You can find it in the Settings > System > Advanced > Sudo. Use runmode "inline" to get a linux sudo-like experience.
-
 >[!WARNING]
->**Security warning:** The "inheritConsole" (inline mode for sudo) feature is dangerous because a program in user space can easily take over a subprocess with higher privileges, and for AutoSudo it can be up to system (Ring0). It is not recommended to add any script engine (like cmd, powershell, vbscript) to AutoSudo because they can be easily exploited. This is only an **experimental** feature, and is **NOT SAFE**.
-
-AutoSudo's authlist **does not** contain information or limitation for the command line arguments. So if an executable is approved, it can be launched with any command line arguments without asking for confirmation.
-
-This can also be used to exploit the system easily, if the approved executable can do something with specific arguments. (like powershell or cmd, which can directly run inline code by argument input).
-
-## About .authlist
-
-.authlist is a configuration file that is in the same directory as the service executable. It contains rules that specify which executables can be launched with elevated privileges, and under what conditions. Each line in the .authlist file represents a rule with the following format:
-
-```
-file_path|level|hash
-```
-
-It is not suggested to edit the .authlist file manually. If you do so, make sure the service is stopped before editing, otherwise the changes will be overwritten by the service when it is stopped or when a new rule is added.
-
+> An elevated process that shares a console may receive input from less privileged processes. Path and hash rules do not restrict command-line arguments. Avoid automatically approving command interpreters and script engines such as cmd.exe and PowerShell.
 
 ## Service Management
 
@@ -118,7 +93,6 @@ The return is expected to contain following information:
 - Whether the service is running
 - The PID of the service process
 - The number of processed requests since last time the service is started (approved/auto approved/all)
-- The number of entries in the .authlist file
 - The system memory usage of the service process
 
 
