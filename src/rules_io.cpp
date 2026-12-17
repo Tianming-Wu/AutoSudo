@@ -54,17 +54,15 @@ std::string describeFailure(RuleClient::Failure failure)
 {
     switch (failure) {
     case RuleClient::Failure::NotReached:
-        return "the service did not answer on its control channel: it is either not running, or it "
-               "does not let this process in (that channel is created for administrators)";
+        return "Could not connect to the AutoSudo service. Check that the service is running "
+               "and that this application has administrator privileges.";
     case RuleClient::Failure::SilentRefusal:
-        return "the service took the request and closed the connection without answering it: it "
-               "refused it, which is what its control channel does for a caller it does not count "
-               "as an administrator";
+        return "The rule request failed without a response from the AutoSudo service.";
     case RuleClient::Failure::UnreadableAnswer:
-        return "the answer from the service could not be read";
+        return "Could not read the response from the AutoSudo service.";
     case RuleClient::Failure::None:
     default:
-        return "the operation failed";
+        return "The rule operation failed.";
     }
 }
 
@@ -103,31 +101,31 @@ scl2::json rulesToDocument(const std::vector<RuleEntry>& rules)
 bool documentToRules(const scl2::json& document, std::vector<RuleEntry>& out, std::string& error)
 {
     if (!document.is_object() || !document.has_key("kind") || !document.has_key("rules")) {
-        error = "this is not a rules file";
+        error = "The file is not a valid AutoSudo rules file.";
         return false;
     }
 
     if (document.at("kind").as_string() != kRulesKind) {
-        error = "this file was written by something else: " + document.at("kind").as_string();
+        error = "Unrecognized rules file type: " + document.at("kind").as_string();
         return false;
     }
 
     const int64_t format = document.has_key("format") ? document.at("format").as_int() : 0;
     if (format != kRulesFormat) {
-        error = "rules file format " + std::to_string(format) + ", this build reads "
-              + std::to_string(kRulesFormat);
+        error = "Unsupported rules file format version " + std::to_string(format)
+              + ". Expected version " + std::to_string(kRulesFormat) + ".";
         return false;
     }
 
     const std::vector<scl2::json_value>& list = document.at("rules").as_array();
     if (list.size() > limits::maxRules) {
-        error = "the file holds more rules than the limit allows";
+        error = "The number of rules in the file exceeds the limit.";
         return false;
     }
 
     for (const scl2::json_value& entry : list) {
         if (!entry.is_object()) {
-            error = "a rule in the file is not an object";
+            error = "Each rule in the file must be a JSON object.";
             return false;
         }
 

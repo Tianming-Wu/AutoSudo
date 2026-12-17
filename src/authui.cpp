@@ -21,7 +21,7 @@ namespace authui {
 
 namespace {
 
-// The name a permission level goes by in the dialog. A lookup with a fallback, not an index:
+// The permission token passed to AuthUI on the command line. A lookup with a fallback, not an index:
 // PermissionLevel has more values than the three that have a name, and the array this used
 // to index had exactly three entries.
 const wchar_t* levelName(PermissionLevel level)
@@ -45,22 +45,10 @@ const wchar_t* authUITypeName(AuthUIType type)
     }
 }
 
-// The name a permission level goes by in front of the user. The dialog takes the short
-// upper case one; a notification has room to say what it means.
-const wchar_t* levelNameForUser(PermissionLevel level)
-{
-    switch(level) {
-    case PermissionLevel::User:   return L"用户级";
-    case PermissionLevel::Admin:  return L"管理员级";
-    case PermissionLevel::System: return L"SYSTEM";
-    default:                      return L"未知级别";
-    }
-}
-
 std::wstring describeCaller(const callerid::CallerInfo& caller)
 {
     if (!caller.identified) {
-        return L"无法读取（连接的对端令牌读不出来）";
+        return L"无法通过连接对端的访问令牌识别";
     }
 
     return scl2::str_to_wstr(caller.describe());
@@ -253,11 +241,11 @@ bool notify(DWORD sessionId, const std::wstring& title, const std::wstring& body
 bool notifyAutoApproved(const std::wstring& executable, PermissionLevel level,
                         const callerid::CallerInfo& caller)
 {
-    const std::wstring body = executable
-        + L"\n允许至：" + levelNameForUser(level)
-        + L"\n\n发起进程：" + describeCaller(caller);
+    const std::wstring body = L"目标程序：" + executable
+        + L"\n请求权限：" + permissionLabel(levelName(level))
+        + L"\n发起进程：" + describeCaller(caller);
 
-    return notify(L"AutoSudo：已自动通过", body);
+    return notify(L"AutoSudo 已自动批准执行请求", body);
 }
 
 } // namespace authui

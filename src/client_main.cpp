@@ -184,8 +184,9 @@ int ExecuteCommand(const std::wstring& commandLine, PermissionLevel permLevel = 
         logt.error() << "Reason: " << platform::windows::TranslateLastError();
         #ifdef AUTOSUDO_GUI
         MessageBox(nullptr,
-                  L"无法连接到 AutoSudo 服务。\n请确保服务已安装并正在运行。",
-                  L"AutoSudo 连接错误",
+                  L"无法连接到 AutoSudo 服务。AutoSudo 将尝试通过 Windows 用户账户控制（UAC）启动程序。\n"
+                  L"请检查 AutoSudo 服务是否已安装并正在运行。",
+                  L"AutoSudo 服务连接失败",
                   MB_OK | MB_ICONERROR);
         #endif
 
@@ -204,8 +205,8 @@ int ExecuteCommand(const std::wstring& commandLine, PermissionLevel permLevel = 
         logt.error() << "Failed to send command to AutoSudo service.";
         #ifdef AUTOSUDO_GUI
         MessageBox(nullptr,
-                L"无法发送命令到 AutoSudo 服务。\n请联系开发者并提供日志。",
-                L"AutoSudo 连接错误",
+                L"无法向 AutoSudo 服务发送执行请求。AutoSudo 将尝试通过 Windows 用户账户控制（UAC）启动程序。",
+                L"AutoSudo 请求发送失败",
                 MB_OK | MB_ICONERROR);
         #endif
 
@@ -549,7 +550,7 @@ int wmain(int argc, wchar_t** argv) {
     // 执行命令模式
     if(exec) {
         if (commandLine.empty()) {
-            std::wcout << L"Error: No command specified after permission flag" << std::endl;
+            std::wcout << L"未指定要执行的命令。请使用 --help 查看用法。" << std::endl;
             result = 1;
         } else {
             // 执行命令

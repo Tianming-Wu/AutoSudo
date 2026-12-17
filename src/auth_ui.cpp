@@ -72,8 +72,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
         if (!scf::register_notifications(notificationAumid, notificationDisplayName,
                                          notificationShortcutName, L"")) {
             MessageBoxW(nullptr,
-                        L"无法向 Windows 注册通知身份：开始菜单快捷方式没写上 AUMID。\n"
-                        L"通知会被系统默默丢弃。",
+                        L"未能创建或验证带有应用程序用户模型 ID（AUMID）的开始菜单快捷方式。\n"
+                        L"本次通知未发送。",
                         L"AutoSudo 通知不可用", MB_OK | MB_ICONWARNING | MB_SYSTEMMODAL);
             return cleanup(1);
         }
@@ -108,36 +108,36 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
     AuthUIType uiType = getType(argv[1]);
     
     // std::wstring confirmType = argv[1];  // NOTFOUND, INSUFFICIENTLEVEL, HASHMISMATCH
-    std::wstring authLevel = argv[2];    // USER, ADMIN, SYSTEM
+    std::wstring authLevel = permissionLabel(argv[2]);
     std::wstring programPath = argv[3];  // 程序路径
 
     // 发起进程：服务从连接对端的令牌里读出来的，不是请求里自称的（客户端无法伪造）。
     // 旧调用方不给这个参数，那时这一段为空。
     std::wstring callerLine;
     if (argc >= 5) {
-        callerLine = L"\n\n发起进程: " + std::wstring(argv[4]);
+        callerLine = L"\n发起进程：" + std::wstring(argv[4]);
     }
 
     // 构建确认消息
     std::wstring message;
-    std::wstring title = L"AutoSudo 权限请求";
+    std::wstring title = L"AutoSudo 执行授权";
 
     switch(uiType) {
     case NoRuleMatched:
-        message = L"没有规则匹配程序：\n\n"
-                  L"程序: " + programPath + L"\n\n"
-                  L"请求权限级别: " + authLevel + callerLine + L"\n\n"
-                  L"是否允许执行？";
+        message = L"没有规则可自动批准此请求。\n\n"
+                  L"目标程序：" + programPath + L"\n"
+                  L"请求权限：" + authLevel + callerLine + L"\n\n"
+                  L"是否允许本次执行？";
         break;
     case InsufficientLevel:
-        message = L"程序需要提升权限级别：\n\n"
-                  L"程序: " + programPath + L"\n\n"
-                  L"当前允许级别不足，请求提升至: " + authLevel + callerLine + L"\n\n"
-                  L"是否同意提升权限？";
+        message = L"请求的权限超出规则允许的范围。\n\n"
+                  L"目标程序：" + programPath + L"\n"
+                  L"请求权限：" + authLevel + callerLine + L"\n\n"
+                  L"是否允许本次执行？";
         break;
     
     default:
-        MessageBox(nullptr, L"未知的权限请求类型。", L"AutoSudo 错误", 
+        MessageBox(nullptr, L"无法识别授权请求类型。", L"AutoSudo 授权错误",
                   MB_OK | MB_ICONWARNING | MB_SYSTEMMODAL);
         return cleanup(1);
     }

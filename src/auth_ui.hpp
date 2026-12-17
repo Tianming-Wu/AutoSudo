@@ -6,6 +6,8 @@
 */
 #pragma once
 
+#include <string_view>
+
 // The identity a notification is shown under, and the Start menu shortcut that carries it.
 //
 // The shell reads the AUMID of a notification's sender from that shortcut, so both the
@@ -21,6 +23,14 @@ enum AuthUIType : int {
 constexpr const wchar_t* AuthUITypeStr[] = {
     L"NORULEMATCHED", L"INSUFFICIENTLEVEL"
 };
+
+inline const wchar_t* permissionLabel(std::wstring_view level)
+{
+    if (level == L"USER") return L"用户权限";
+    if (level == L"ADMIN") return L"管理员权限";
+    if (level == L"SYSTEM") return L"SYSTEM 权限";
+    return L"未知权限";
+}
 
 // 删除相关的逻辑已经移除，它们不会在 AuthUI 中处理。
 // 这部分由 RuleEngine API 管理。

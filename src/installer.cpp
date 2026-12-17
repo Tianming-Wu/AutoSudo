@@ -75,16 +75,15 @@ bool InstallService()
         return false;
     }
     
-    logt.info() << "Service installed successfully!";
+    logt.info() << "AutoSudo service installed.";
 #ifdef AUTOSUDO_GUI
     MessageBox(nullptr,
-               L"服务安装成功！\n\n"
-               L"您可以在服务管理器中启动“Auto Sudo Service”服务，"
-               L"或者重启计算机以自动启动该服务。",
-               L"安装成功",
+               L"AutoSudo 服务已安装。\n\n"
+               L"请在 Windows 的“服务”中启动“Auto Sudo Service”，或重启计算机以自动启动服务。",
+               L"安装 AutoSudo 服务",
                MB_OK | MB_ICONINFORMATION);
 #else
-    std::cout << "Service installed successfully!" << std::endl;
+    std::cout << "AutoSudo service installed. Run AutoSudo --start to start it." << std::endl;
 #endif
     
     CloseServiceHandle(service);
@@ -108,15 +107,16 @@ bool UninstallService()
     
     bool success = DeleteService(service);
     
-    logt.info() << "Service uninstalled successfully!";
+    logt.info() << (success ? "AutoSudo service marked for deletion." : "Failed to uninstall the AutoSudo service.");
 
 #ifdef AUTOSUDO_GUI
     MessageBox(nullptr,
-               L"服务卸载成功！",
-               L"卸载成功",
-               MB_OK | MB_ICONINFORMATION);
+               success ? L"AutoSudo 服务已标记为删除。" : L"无法卸载 AutoSudo 服务。",
+               L"卸载 AutoSudo 服务",
+               MB_OK | (success ? MB_ICONINFORMATION : MB_ICONERROR));
 #else
-    std::cout << "Service uninstalled successfully!" << std::endl;
+    std::cout << (success ? "AutoSudo service marked for deletion." : "Failed to uninstall the AutoSudo service.")
+              << std::endl;
 #endif
 
     CloseServiceHandle(service);
@@ -142,20 +142,19 @@ bool _StartService()
     
     bool success = ::StartService(service, 0, nullptr);
     if (success) {
-        logt.info() << "Service started successfully!";
+        logt.info() << "AutoSudo service start requested.";
     } else {
         logt.error() << "StartService failed: " << platform::windows::TranslateLastError();
     }
 
-    logt.info() << "Service started successfully!";
-
 #ifdef AUTOSUDO_GUI
     MessageBox(nullptr,
-               L"服务启动成功！",
-               L"启动成功",
-               MB_OK | MB_ICONINFORMATION);
+               success ? L"已提交 AutoSudo 服务的启动请求。" : L"无法启动 AutoSudo 服务。详情请查看日志。",
+               L"启动 AutoSudo 服务",
+               MB_OK | (success ? MB_ICONINFORMATION : MB_ICONERROR));
 #else
-    std::cout << "Service started successfully!" << std::endl;
+    std::cout << (success ? "AutoSudo service start requested." : "Failed to start the AutoSudo service. See the log for details.")
+              << std::endl;
 #endif
     
     CloseServiceHandle(service);
@@ -182,20 +181,19 @@ bool _StopService()
     SERVICE_STATUS status;
     bool success = ControlService(service, SERVICE_CONTROL_STOP, &status);
     if (success) {
-        logt.info() << "Service stopped successfully!";
+        logt.info() << "AutoSudo service stop requested.";
     } else {
         logt.error() << "ControlService failed: " << platform::windows::TranslateLastError();
     }
 
-    logt.info() << "Service stopped successfully!";
-
 #ifdef AUTOSUDO_GUI
     MessageBox(nullptr,
-               L"服务停止成功！",
-               L"停止成功",
-               MB_OK | MB_ICONINFORMATION);
+               success ? L"已提交 AutoSudo 服务的停止请求。" : L"无法停止 AutoSudo 服务。详情请查看日志。",
+               L"停止 AutoSudo 服务",
+               MB_OK | (success ? MB_ICONINFORMATION : MB_ICONERROR));
 #else
-    std::cout << "Service stopped successfully!" << std::endl;
+    std::cout << (success ? "AutoSudo service stop requested." : "Failed to stop the AutoSudo service. See the log for details.")
+              << std::endl;
 #endif
     
     CloseServiceHandle(service);

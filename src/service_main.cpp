@@ -868,9 +868,9 @@ void LoadApprovalRules(ApprovalEngine& engine)
 
     logt.error() << "Failed to load the approval rules, continuing with none.";
 
-    authui::notify(L"AutoSudo：规则库未通过校验",
-                   L"规则库无法读取或未通过完整性校验，已被移到 rules.db.invalid。"
-                   L"服务现在对所有请求都会询问你的意见。");
+    authui::notify(L"AutoSudo 未能加载规则库",
+                   L"规则库 rules.db 无法读取或未通过验证，现有授权规则未生效。\n"
+                   L"服务将对执行请求逐次征求授权。详细信息请查看服务日志。");
 }
 
 VOID WINAPI ServiceMain(DWORD argc, LPTSTR* argv) {

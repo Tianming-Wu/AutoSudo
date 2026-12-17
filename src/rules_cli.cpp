@@ -393,7 +393,7 @@ int applyRules(const std::wstring& source)
 int exportRules(const std::wstring& target)
 {
     if (target == L"-") {
-        std::cout << "export writes a file; give it a name\n";
+        std::cout << "Specify an output file: rules_cli export <file>\n";
         return kExitFailed;
     }
 
@@ -409,7 +409,7 @@ int exportRules(const std::wstring& target)
 int importRules(const std::wstring& source)
 {
     if (source == L"-") {
-        std::cout << "import reads a file; give it a name\n";
+        std::cout << "Specify an input file: rules_cli import <file>\n";
         return kExitFailed;
     }
 
