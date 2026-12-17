@@ -9,6 +9,7 @@
 #include <SharedCppLib2/logt.hpp>
 
 #include <windows.h>
+#include <userenv.h>
 #include <wtsapi32.h>
 
 #include <string>
@@ -121,6 +122,7 @@ bool launchInSession(DWORD sessionId, const std::wstring& commandLine,
 
     PROCESS_INFORMATION process = {0};
     BOOL started = FALSE;
+    DWORD launchError = ERROR_SUCCESS;
 
     if (wintoken::isNonServiceMode()) {
         // A debug run is not a service: there is no session 0 to move a token into, and the
@@ -134,6 +136,9 @@ bool launchInSession(DWORD sessionId, const std::wstring& commandLine,
         started = CreateProcessW(nullptr, const_cast<LPWSTR>(commandLine.c_str()),
                                  nullptr, nullptr, FALSE, 0, nullptr, nullptr,
                                  &startup, &process);
+        if (!started) {
+            launchError = GetLastError();
+        }
     } else {
         HANDLE token = adminTokenForSession(sessionId);
         if (token == nullptr) {
@@ -147,14 +152,28 @@ bool launchInSession(DWORD sessionId, const std::wstring& commandLine,
             return false;
         }
 
+        // Changing the token and session does not replace the service's environment.
+        LPVOID environment = nullptr;
+        if (!CreateEnvironmentBlock(&environment, token, FALSE)) {
+            logt.warn() << "Failed to create the AuthUI environment for session " << sessionId
+                        << ": " << platform::windows::TranslateLastError();
+        }
+
         started = CreateProcessAsUser(token, nullptr, const_cast<LPWSTR>(commandLine.c_str()),
-                                      nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                                      nullptr, nullptr, FALSE,
+                                      environment ? CREATE_UNICODE_ENVIRONMENT : 0, environment, nullptr,
                                       &startup, &process);
+        if (!started) {
+            launchError = GetLastError();
+        }
+        if (environment != nullptr) {
+            DestroyEnvironmentBlock(environment);
+        }
         CloseHandle(token);
     }
 
     if (!started) {
-        logt.error() << "Failed to start AuthUI: " << platform::windows::TranslateLastError();
+        logt.error() << "Failed to start AuthUI: " << platform::windows::TranslateError(launchError);
         return false;
     }
 
