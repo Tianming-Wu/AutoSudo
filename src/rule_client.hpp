@@ -45,10 +45,13 @@ public:
     // List all current rules
     // Returns the list of rules, or empty vector on failure
     std::vector<RuleEntry> listRules();
-    bool listRules(std::vector<RuleEntry>& outRules);
+    bool listRules(std::vector<RuleEntry>& outRules, bool* recovery = nullptr, bool* partial = nullptr);
+    bool restore(const std::vector<RuleEntry>& reviewed);
 
     // Replace every rule with these, uids and order included. Returns true on success.
-    bool importRules(const std::vector<RuleEntry>& rules);
+    bool importRules(const std::vector<RuleEntry>& rules, std::string* error = nullptr,
+                     const std::vector<RuleEntry>* expected = nullptr);
+    bool evaluate(const AutoSudoRequest& request, std::string& report);
 
     // What the last operation ran into, so a caller can tell the two things a client is in a
     // position to know apart. The service does not send a reply when it refuses a caller - a write

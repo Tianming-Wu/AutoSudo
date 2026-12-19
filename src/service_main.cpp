@@ -1,3 +1,5 @@
+#include "authlib.hpp"
+#include <SharedCppLib2/sha256.hpp>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -17,6 +19,7 @@
 // #include "auth.hpp" // deprecated module, replaced by approval (RuleEngine)
 #include "wintoken.hpp"
 // #include "authlib.hpp"
+#include <SharedCppLib2/sha256.hpp>
 #include "approval.hpp"
 
 #include "auth_ui.hpp"
@@ -177,7 +180,7 @@ bool CreateProcessWithContext(const AutoSudoRequest& context, HANDLE token) {
     return true;
 }
 
-bool CreateProcessInUserSession(const AutoSudoRequest& request, const callerid::CallerInfo& caller,
+bool CreateProcessInUserSession(const AutoSudoRequest& request,
                                std::string* brokerToken, std::string* brokerPipeName) {
     LOGT_LOCAL("CreateProcessInUserSession");
     DWORD targetSessionId = request.targetSessionId;
@@ -216,88 +219,6 @@ bool CreateProcessInUserSession(const AutoSudoRequest& request, const callerid::
                 workingDirectoryForCreate.clear();
             }
         }
-    }
-
-    // 如果设置了 deleteAuth 标志，询问用户是否删除授权
-    // 26.03.22: 这套判断逻辑已经不适用于新的规则系统，将于未来版本完全移除
-    // if (request.deleteAuth) {
-    //     int authUIResult = RequestUserConfirmation(request, AuthUIType::ConfirmDeletion);
-    //     if (authUIResult == static_cast<int>(AuthUIResult::Delete)) {
-    //         // 用户选择删除
-    //         logt.info() << "User confirmed deletion of: " << request.program;
-    //         auth::authlist.remove(request.program);
-    //         dirBack();
-    //         return true;  // 删除授权后返回true，不执行程序
-    //     } else if (authUIResult == static_cast<int>(AuthUIResult::Deny)) {
-    //         // 用户选择取消
-    //         logt.info() << "User cancelled deletion operation";
-    //         dirBack();
-    //         return false;
-    //     }
-    //     // authUIResult == AuthUIResult::Allow 时继续执行授权检查
-    // }
-
-    // 授权判断流程：
-
-    ApprovalResult apr;
-    try {
-        apr = ApprovalEngine::evaluate(protToRequest(request));
-    } catch (const std::exception& ex) {
-        logt.error() << "Exception during approval evaluation: " << ex.what();
-        // 评估失败，视为拒绝
-        return false;
-    }
-
-    logt.debug() << "Approval result: " << static_cast<int>(apr.result) 
-                << (apr.reason.has_value() ? ", reason: " + apr.reason.value() : "")
-                << ", allowed level: " << static_cast<int>(apr.allowUpTo);
-
-    switch(apr.result) {
-        case ApprovalResultId::Denied:
-            logt.info() << "Authorization denied by approval engine" << (apr.reason.has_value() ? ", reason: " + apr.reason.value() : "");
-            ///TODO: Post a toast notification to inform the user about the denial and possible reasons.
-            return false;
-
-        case ApprovalResultId::Approved:
-            logt.debug() << "Authorization approved by approval engine.";
-
-            // Check the permission level
-            if (apr.allowUpTo >= request.requestedPermissionLevel) {
-                // Nothing goes wrong. A rule allowed this and nobody was asked, which is the
-                // one outcome with no other way of reaching the user: the process is already
-                // starting by the time anyone could look at it.
-                authui::notifyAutoApproved(request.executableFullPath,
-                                           request.requestedPermissionLevel, caller);
-                break;
-            } else {
-                logt.info() << "Approval engine allows up to " << static_cast<int>(apr.allowUpTo) 
-                            << " but requested level is " << static_cast<int>(request.requestedPermissionLevel);
-                // Bypass to RequestUserConfirmation.
-                // Later we may add a individual rule to determine the behavior when the permission level is insufficient.
-            }
-
-        case ApprovalResultId::RequestConfirmation:
-            ///TODO: RequestUserConfirmation also needs to be adapted to the new approval engine.
-            
-            // The rule handing UI is moved to a separate project made with Qt.
-            // The intergration is done by AutoSudoSdk, use CMake install to make it available.
-            // Check AutoSudoGUI project for details.
-
-            ///TODO: Distinguish between no rules and not found.
-            // Insufficient level is not supported by the current RuleEngine design.
-
-            if (authui::confirm(request, AuthUIType::NoRuleMatched, &caller) != static_cast<int>(AuthUIResult::Allow)) {
-                return false;
-            }
-            // 用户确认，更新权限级别
-            // auth::authlist.insert(request.program, request.requestedPermissionLevel);
-            break;
-        case ApprovalResultId::Fail:
-            logt.error() << "Authorization evaluation failed, treating as Denied." << (apr.reason.has_value() ? " Reason: " + apr.reason.value() : "");
-            return false;
-        default:
-            logt.fatal() << "Unexpected approval result.";
-            return false;
     }
 
     HANDLE targetToken = wintoken::getToken(request.requestedPermissionLevel, request);
@@ -433,7 +354,43 @@ bool CreateProcessInUserSession(const AutoSudoRequest& request, const callerid::
     return success;
 }
 
-// Handle process execution request
+// Both process creation paths must use the same policy. Never hold the rule
+// mutex while waiting for a person or interacting with the notification UI.
+static ApprovalRequest approvalContext(const AutoSudoRequest& request, const callerid::CallerInfo& caller)
+{
+    auto context = protToRequest(request);
+    context.user_sid = caller.userSid;
+    context.session_id = caller.sessionId;
+    context.callerPath = caller.imagePath;
+    return context;
+}
+
+static bool authorizeExecution(const AutoSudoRequest& request, const callerid::CallerInfo& caller)
+{
+    LOGT_LOCAL("authorizeExecution");
+    ApprovalResult decision;
+    try {
+        std::lock_guard<std::mutex> lock(engineMutex);
+        decision = ApprovalEngine::evaluate(approvalContext(request, caller));
+    } catch (const std::exception& ex) {
+        logt.error() << "Authorization failed: " << ex.what();
+        return false;
+    }
+    if (decision.result == ApprovalResultId::Approved &&
+        decision.allowUpTo >= request.requestedPermissionLevel) {
+        authui::notifyAutoApproved(request.executableFullPath, request.requestedPermissionLevel, caller);
+        return true;
+    }
+    if (decision.result != ApprovalResultId::RequestConfirmation &&
+        decision.result != ApprovalResultId::Approved) return false;
+
+    auto type = AuthUIType::NoRuleMatched;
+    if (decision.hashMismatch) type = AuthUIType::HashMismatch;
+    else if (decision.insufficientLevel || decision.result == ApprovalResultId::Approved)
+        type = AuthUIType::InsufficientLevel;
+    return authui::confirm(request, type, &caller) == static_cast<int>(AuthUIResult::Allow);
+}
+
 bool HandleExecutionRequest(scl2::pipe::server_client& client, const scl2::bytearray& data,
                            const callerid::CallerInfo& caller) {
     LOGT_LOCAL("HandleExecutionRequest");
@@ -453,17 +410,18 @@ bool HandleExecutionRequest(scl2::pipe::server_client& client, const scl2::bytea
     logt.debug() << "Request paths: workingDirectory='" << request.workingDirectory
                  << "', calledPath='" << request.calledPath << "'";
 
-    // The session the caller is in is the session a process for that caller belongs in. A
-    // request naming another one asks to put a process on a different desktop - under fast
-    // user switching the console session is not necessarily the caller's - so the caller's
-    // own session is used instead. 0xFFFFFFFF means the caller's session could not be read,
-    // and then the request is left alone.
-    if (request.useCurrentSession && caller.sessionId != 0xFFFFFFFF
-        && request.targetSessionId != caller.sessionId) {
-        logt.warn() << "Execution request for session " << request.targetSessionId
-                    << " from a caller in session " << caller.sessionId
-                    << "; using the caller's session.";
-        request.targetSessionId = caller.sessionId;
+    // Only the authenticated client's session may receive a confirmation.
+    if (!caller.identified || caller.sessionId == 0xFFFFFFFF) {
+        logt.warn() << "Cannot establish the requesting session";
+        client.write(scl2::bytearray::fromStdWString(L"ERROR: Unknown caller"));
+        client.waitForFinished(std::chrono::seconds(1));
+        return false;
+    }
+    request.targetSessionId = caller.sessionId;
+    if (!authorizeExecution(request, caller)) {
+        client.write(scl2::bytearray::fromStdWString(L"ERROR: Authorization denied"));
+        client.waitForFinished(std::chrono::seconds(1));
+        return false;
     }
 
     // 根据上下文决定创建方式
@@ -473,7 +431,7 @@ bool HandleExecutionRequest(scl2::pipe::server_client& client, const scl2::bytea
 
     if (request.useCurrentSession && request.targetSessionId != 0xFFFFFFFF) {
         logt.debug() << "using CreateProcessInUserSession";
-        success = CreateProcessInUserSession(request, caller, &brokerToken, &brokerMsgPipe);
+        success = CreateProcessInUserSession(request, &brokerToken, &brokerMsgPipe);
     } else {
         logt.debug() << "using CreateProcessWithContext";
         // No session was asked for, so the approved level is what the child runs as: the
@@ -550,11 +508,43 @@ bool ProcessRuleOperation(scl2::pipe::server_client& client, const scl2::bytearr
         }
 
         RuleEngineOperationResult result;
-        
+        if (op.op == RuleEngineOperation::Evaluate) {
+            // No creation path, token acquisition, notifications or writes in a preview.
+            if (!caller.isPrivileged()) return false;
+            auto request = AutoSudoRequest::load(op.payload);
+            if (!request.validate(reason)) throw std::invalid_argument(reason);
+            auto decision = ApprovalEngine::evaluate(approvalContext(request, caller), true);
+            result.success = decision.result != ApprovalResultId::Fail;
+            result.message = "Preview using the connected caller. No process started.\n";
+            for (const auto& line : decision.trace) result.message += line + "\n";
+            result.message += "Decision: ";
+            switch (decision.result) {
+            case ApprovalResultId::Approved: result.message += "APPROVE"; break;
+            case ApprovalResultId::Denied: result.message += "DENY"; break;
+            case ApprovalResultId::RequestConfirmation: result.message += "CONFIRM"; break;
+            default: result.message += "ERROR (DENY)";
+            }
+            if (decision.hashMismatch) result.message += "\nSHA-256 mismatch in a matching path or filename branch.";
+            if (decision.matchedUid) result.message += " (root #" + std::to_string(decision.matchedUid) + ")";
+            if (decision.reason) result.message += "\n" + *decision.reason;
+            client.write(result.dump());
+            client.waitForFinished(std::chrono::seconds(1));
+            return result.success;
+        }
+        if (op.op == RuleEngineOperation::Restore ||
+            (enginePtr->recovering() && op.op != RuleEngineOperation::List)) {
+            result.success = op.op == RuleEngineOperation::Restore && caller.isPrivileged() &&
+                             enginePtr->restore(op.payload);
+            if (!result.success) result.message = "Recovery requires administrator review of the current snapshot.";
+            client.write(result.dump());
+            client.waitForFinished(std::chrono::seconds(1));
+            return result.success;
+        }
+        auto edited = enginePtr->draft();
         switch (op.op) {
             case RuleEngineOperation::Create: {
                 logt.info() << "Creating new rule, type=" << static_cast<int>(op.ruleType);
-                apprule_uid_t newUid = enginePtr->create(
+                apprule_uid_t newUid = edited.create(
                     static_cast<ApprovalRule::Type>(op.ruleType),
                     static_cast<ApprovalRule::EType>(op.ruleEType),
                     static_cast<ApprovalRule::Action>(op.ruleAction),
@@ -570,7 +560,7 @@ bool ProcessRuleOperation(scl2::pipe::server_client& client, const scl2::bytearr
             
             case RuleEngineOperation::Modify: {
                 logt.info() << "Modifying rule, uid=" << op.targetUid;
-                bool success = enginePtr->modify(
+                bool success = edited.modify(
                     op.targetUid,
                     static_cast<ApprovalRule::Type>(op.ruleType),
                     static_cast<ApprovalRule::EType>(op.ruleEType),
@@ -586,7 +576,7 @@ bool ProcessRuleOperation(scl2::pipe::server_client& client, const scl2::bytearr
             
             case RuleEngineOperation::Delete: {
                 logt.info() << "Deleting rule, uid=" << op.targetUid;
-                bool success = enginePtr->remove(op.targetUid);
+                bool success = edited.remove(op.targetUid);
                 result.success = success;
                 result.message = success ? "Rule deleted successfully" : "Failed to delete rule: UID not found";
                 break;
@@ -596,7 +586,7 @@ bool ProcessRuleOperation(scl2::pipe::server_client& client, const scl2::bytearr
                 logt.info() << "Moving rule, uid=" << op.targetUid << " to order=" << op.moveToOrder.value_or(0);
                 bool success = false;
                 if (op.moveToOrder.has_value()) {
-                    success = enginePtr->moveTo(op.targetUid, op.moveToOrder.value());
+                    success = edited.moveTo(op.targetUid, op.moveToOrder.value());
                     result.message = success ? "Rule moved successfully" : "Failed to move rule";
                 } else {
                     result.message = "Move operation requires moveToOrder value";
@@ -610,10 +600,16 @@ bool ProcessRuleOperation(scl2::pipe::server_client& client, const scl2::bytearr
 
                 // The rules in it are checked by the engine, and the set replaces the current
                 // one only if all of them pass: half a policy is not a policy.
+                if (!op.expectedDigest.empty() &&
+                    op.expectedDigest != scl2::sha256::hash(RuleSet{enginePtr->listRules()}.dump())) {
+                    result.success = false;
+                    result.message = "Rules changed in another window. Refresh and retry.";
+                    break;
+                }
                 const RuleSet imported = RuleSet::load(op.payload);
 
                 std::string importReason;
-                const bool imported_ok = enginePtr->importRules(imported.rules, importReason);
+                const bool imported_ok = edited.importRules(imported.rules, importReason);
 
                 result.success = imported_ok;
                 result.message = imported_ok
@@ -625,6 +621,8 @@ bool ProcessRuleOperation(scl2::pipe::server_client& client, const scl2::bytearr
             case RuleEngineOperation::List: {
                 logt.info() << "Listing all rules";
                 RuleListResponse listResponse;
+                listResponse.recovery = enginePtr->recovering();
+                listResponse.partial = enginePtr->partialRecovery();
                 listResponse.rules = enginePtr->listRules();
                 logt.info() << "List operation returns " << listResponse.rules.size() << " rules";
                 client.write(listResponse.dump());
@@ -640,7 +638,11 @@ bool ProcessRuleOperation(scl2::pipe::server_client& client, const scl2::bytearr
                 break;
         }
         
-        // Send result
+        if (result.success && !enginePtr->commit(edited)) {
+            result.success = false;
+            result.createdUid = 0;
+            result.message = "Could not persist the encrypted rule set. No changes were applied.";
+        }
         client.write(result.dump());
         if(!client.waitForFinished(std::chrono::seconds(1))) {
             logt.warn() << "Client did not acknowledge rule operation response.";
@@ -843,14 +845,8 @@ void MainServiceLoop() {
 }
 
 
-// Load the rules, and tell the user when they are not in effect.
-//
-// A database that cannot be read must not keep the service from starting: no rules is "ask
-// the user about everything", which is the safe end of the scale. What it does need is
-// saying out loud - the rules the user wrote are not in effect, and nothing else would tell
-// them. That is what the notification is for; the service cannot show one from session 0,
-// so AuthUI shows it where the user is.
-void LoadApprovalRules(ApprovalEngine& engine)
+// Never enter the request loop or save an empty policy after a failed load.
+bool LoadApprovalRules(ApprovalEngine& engine)
 {
     LOGT_LOCAL("LoadApprovalRules");
 
@@ -863,26 +859,26 @@ void LoadApprovalRules(ApprovalEngine& engine)
     }
 
     if (loaded) {
-        return;
+        if (engine.recovering())
+            authui::notify(L"AutoSudo 已进入规则恢复模式",
+                           engine.partialRecovery()
+                           ? L"仅能恢复部分规则。自动批准已停用，请管理员在管理界面中核对规则。"
+                           : L"主规则库无法加载。所有请求均需手动确认。请管理员在管理界面中核对并恢复规则副本。");
+        return true;
     }
 
-    logt.error() << "Failed to load the approval rules, continuing with none.";
+    logt.error() << "Failed to load the approval rules. Startup aborted.";
 
     authui::notify(L"AutoSudo 未能加载规则库",
-                   L"规则库 rules.db 无法读取或未通过验证，现有授权规则未生效。\n"
-                   L"服务将对执行请求逐次征求授权。详细信息请查看服务日志。");
+                   L"规则库损坏、格式不兼容或密钥不可用。服务未启动。\n"
+                   L"请联系管理员检查服务日志。");
+    return false;
 }
 
 VOID WINAPI ServiceMain(DWORD argc, LPTSTR* argv) {
     LOGT_LOCAL("ServiceMain");
 
     logt::claim("ServiceMain");
-
-    // auth::authlist.load();
-
-    ApprovalEngine engine; // Create engine instance
-
-    LoadApprovalRules(engine);
 
     serviceStatusHandle = RegisterServiceCtrlHandler(L"AutoSudoService", ServiceCtrlHandler);
     
@@ -902,6 +898,20 @@ VOID WINAPI ServiceMain(DWORD argc, LPTSTR* argv) {
     
     SetServiceStatus(serviceStatusHandle, &serviceStatus);
     
+    ApprovalEngine engine(false);
+    try {
+        authlib::requireSystem();
+        authlib::checkInstallation(false);
+        logt::addfile(authlib::dataDirectory() / "autosudo_service.log", true);
+        if (!LoadApprovalRules(engine)) throw std::runtime_error("Rule initialization failed");
+    } catch (const std::exception& ex) {
+        logt.error() << ex.what();
+        serviceStatus.dwCurrentState = SERVICE_STOPPED;
+        serviceStatus.dwWin32ExitCode = ERROR_INVALID_DATA;
+        SetServiceStatus(serviceStatusHandle, &serviceStatus);
+        return;
+    }
+
     // 创建停止事件
     serviceStopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     if (!serviceStopEvent) {
@@ -924,11 +934,6 @@ VOID WINAPI ServiceMain(DWORD argc, LPTSTR* argv) {
     
     // 清理
     CloseHandle(serviceStopEvent);
-    // Manual save on service stop.
-    if(!engine.save()) {
-        logt.error() << "Failed to save approval rules while stopping service.";
-    }
-
     serviceStatus.dwCurrentState = SERVICE_STOPPED;
     SetServiceStatus(serviceStatusHandle, &serviceStatus);
     
@@ -942,6 +947,7 @@ int wmain(int argc, wchar_t** argv) {
     logt::claim("ServiceMain");
     // 如果是控制台模式运行（调试用）
     if (argc > 1 && std::wstring(argv[1]) == L"--debug") {
+        if (!allowUnelevatedRuleCallers) return ERROR_ACCESS_DENIED;
         logt::addfile(platform::executable_dir()/"autosudo_service_debug.log", true);
         logt::stdcout(true, true); // Enable console logging
         // auth::authlist.load();
@@ -956,8 +962,9 @@ int wmain(int argc, wchar_t** argv) {
         // has to create one too: without it, the first rule operation has nothing to talk
         // to, and reaching through a null instance is what the check in
         // ProcessRuleOperation exists for.
-        ApprovalEngine engine;
-        LoadApprovalRules(engine);
+        fs::create_directories(authlib::dataDirectory());
+        ApprovalEngine engine(false);
+        if (!LoadApprovalRules(engine)) return ERROR_INVALID_DATA;
         
         serviceStopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
         MainServiceLoop();
@@ -967,14 +974,6 @@ int wmain(int argc, wchar_t** argv) {
     } else {
         // 常规服务模式
         wintoken::setNonServiceMode(false);
-        logt::addfile(platform::executable_dir()/"autosudo_service.log", true);
-
-        // If debug flag file detected, set log level to debug.
-        // This allows debugging in service mode.
-        if(fs::exists(platform::executable_dir() / "debug.flag")) {
-            logt::setFilterLevel(LogLevel::Debug);
-        }
-        
         // 服务模式
         wchar_t serviceName[] = L"AutoSudoService";
         SERVICE_TABLE_ENTRY serviceTable[] = {
@@ -984,7 +983,7 @@ int wmain(int argc, wchar_t** argv) {
     
         if (!StartServiceCtrlDispatcher(serviceTable)) {
             logt::claim("AutoSudoService");
-            logt::addfile(platform::executable_dir()/"autosudo_service_error.log", true);
+
             logt.error() << "StartServiceCtrlDispatcher failed: " << platform::windows::TranslateLastError();
 
             return 1;

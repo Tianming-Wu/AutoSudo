@@ -29,7 +29,7 @@ struct AutoSudoRequest {
 
     // 这些字段仅在控制台客户端（AutoSudo）有效，在 AutoSudoW 中不使用。
     bool inheritConsole = false; // 是否继承控制台
-    int ihConsoleX, ihConsoleY; // 控制台参数，用于 ConPTY 初始化
+    int ihConsoleX = 0, ihConsoleY = 0; // 控制台参数，用于 ConPTY 初始化
 
     // 可选环境变量参数（未完全实装）
     // std::vector<std::wstring> environmentVariables;
@@ -61,6 +61,8 @@ struct RuleEngineOperationRequest {
     PermissionLevel ruleAllowUpTo = PermissionLevel::User;
     scl2::bytearray payload;
     
+    scl2::bytearray expectedDigest; // Optional compare-and-swap guard for whole-tree edits.
+
     // Positions
     std::optional<uint16_t> insertAt;  // For Create: position to insert at
     std::optional<uint16_t> moveToOrder;  // For Modify/Move: target position
@@ -92,12 +94,16 @@ scl2_check_generic_dump_load(RuleEngineOperationResult);
 
 // For List operation response: a single rule entry
 struct RuleEntry {
-    uint16_t uid;
-    uint16_t order;
-    uint16_t type;
-    uint8_t etype;
-    uint32_t action;
-    PermissionLevel allowUpTo;
+    uint16_t uid = 0;
+    uint16_t order = 0;
+    uint16_t parentUid = 0;
+    std::string name;
+    bool negate = false;
+    bool disabled = false;
+    uint16_t type = 0;
+    uint8_t etype = 0;
+    uint32_t action = static_cast<uint32_t>(AutoSudoSdk::Rule::Action::RequestConfirmation);
+    PermissionLevel allowUpTo = PermissionLevel::User;
     scl2::bytearray payload;
     
     scl2::bytearray dump() const;
@@ -106,19 +112,19 @@ struct RuleEntry {
 
 scl2_check_generic_dump_load(RuleEntry);
 
-// List operation response: returns all current rules
-struct RuleListResponse {
+struct RuleSet {
     std::vector<RuleEntry> rules;
-    
+    scl2::bytearray dump() const;
+    static RuleSet load(const scl2::bytearray& data);
+};
+
+struct RuleListResponse : RuleSet {
+    bool recovery = false;
+    bool partial = false;
     scl2::bytearray dump() const;
     static RuleListResponse load(const scl2::bytearray& data);
 };
-
 scl2_check_generic_dump_load(RuleListResponse);
-
-// The same shape in the other direction: an import carries the whole set of rules, and the
-// fields are exactly the ones a list response has, so the type is shared instead of copied.
-using RuleSet = RuleListResponse;
 
 
 // ── The request frame ─────────────────────────────────────────────

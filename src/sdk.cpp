@@ -94,24 +94,6 @@ uint16_t CreateParametersRule(Rule::EType etype, Rule::Action action, Permission
     return client.createRule(Rule::Type::ParametersRule, etype, action, allowUpTo, payload);
 }
 
-// CreateEnvironmentVariableRule(); (removed from plan)
-
-// Note: this should point to a lua script. Check document.
-// This does not have any effect for now, since the evaluation process is incomplete.
-// Lua Engine is not yet inside this project.
-uint16_t CreateCustomScriptRule(Rule::EType etype, Rule::Action action, PermissionLevel allowUpTo, const fs::path& value) {
-    RuleClient client;
-
-    scl2::bytearray payload = scl2::bytearray::fromStdString(scl2::wstr_to_str(value.wstring())); // This is the script path.
-
-    return client.createRule(Rule::Type::CustomScriptRule, etype, action, allowUpTo, payload);
-}
-
-// uint16_t CreateDateRule(Rule::Action action, PermissionLevel allowUpTo,  value);
-// uint16_t CreateTimeRule(Rule::Action action, PermissionLevel allowUpTo,  value);
-// uint16_t CreateDateTimeRule(Rule::Action action, PermissionLevel allowUpTo,  value);
-// uint16_t CreateFileTimeRule(Rule::Action action, PermissionLevel allowUpTo,  value);
-
 uint16_t CreateHashRule(Rule::EType etype, Rule::Action action, PermissionLevel allowUpTo, const std::string& value){
     RuleClient client;
 
@@ -122,16 +104,16 @@ uint16_t CreateHashRule(Rule::EType etype, Rule::Action action, PermissionLevel 
     return client.createRule(Rule::Type::HashRule, etype, action, allowUpTo, payload);
 }
 
-uint16_t CreateVoteRule(Rule::EType etype, Rule::Action action, PermissionLevel allowUpTo, int value){
-    RuleClient client;
-    scl2::bytearray payload;
-    payload.append(value);
-    return client.createRule(Rule::Type::VoteRule, etype, action, allowUpTo, payload);
+
+static bool validPublisher(const std::string& value)
+{
+    return value.size() == 64 && value.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
 }
 
-uint16_t CreateDigitalSignatureRule(Rule::EType etype, Rule::Action action, PermissionLevel allowUpTo /*, no payload */){
+uint16_t CreateDigitalSignatureRule(Rule::EType etype, Rule::Action action, PermissionLevel allowUpTo, const std::string& publisherHex){
     RuleClient client;
-    scl2::bytearray payload; // No payload needed for this rule type.
+    if (!validPublisher(publisherHex) || etype != Rule::EType::Equal) return 0;
+    auto payload = scl2::bytearray::fromHex(publisherHex);
     return client.createRule(Rule::Type::DigitalSignatureRule, etype, action, allowUpTo, payload);
 }
 
@@ -219,12 +201,6 @@ bool ModifyParametersRule(uint16_t uid, Rule::EType etype, Rule::Action action, 
     return ModifyRule(uid, Rule::Type::ParametersRule, etype, action, allowUpTo, payload, moveToOrder);
 }
 
-bool ModifyCustomScriptRule(uint16_t uid, Rule::EType etype, Rule::Action action, PermissionLevel allowUpTo,
-                            const fs::path& value, std::optional<uint16_t> moveToOrder)
-{
-    scl2::bytearray payload = scl2::bytearray::fromStdString(scl2::wstr_to_str(value.wstring()));
-    return ModifyRule(uid, Rule::Type::CustomScriptRule, etype, action, allowUpTo, payload, moveToOrder);
-}
 
 bool ModifyHashRule(uint16_t uid, Rule::EType etype, Rule::Action action, PermissionLevel allowUpTo,
                     const std::string& value, std::optional<uint16_t> moveToOrder)
@@ -233,18 +209,12 @@ bool ModifyHashRule(uint16_t uid, Rule::EType etype, Rule::Action action, Permis
     return ModifyRule(uid, Rule::Type::HashRule, etype, action, allowUpTo, payload, moveToOrder);
 }
 
-bool ModifyVoteRule(uint16_t uid, Rule::EType etype, Rule::Action action, PermissionLevel allowUpTo,
-                    int value, std::optional<uint16_t> moveToOrder)
-{
-    scl2::bytearray payload;
-    payload.append(value);
-    return ModifyRule(uid, Rule::Type::VoteRule, etype, action, allowUpTo, payload, moveToOrder);
-}
 
 bool ModifyDigitalSignatureRule(uint16_t uid, Rule::EType etype, Rule::Action action, PermissionLevel allowUpTo,
-                                std::optional<uint16_t> moveToOrder)
+                                const std::string& publisherHex, std::optional<uint16_t> moveToOrder)
 {
-    scl2::bytearray payload;
+    if (!validPublisher(publisherHex) || etype != Rule::EType::Equal) return false;
+    auto payload = scl2::bytearray::fromHex(publisherHex);
     return ModifyRule(uid, Rule::Type::DigitalSignatureRule, etype, action, allowUpTo, payload, moveToOrder);
 }
 
@@ -288,17 +258,23 @@ std::string ParseRulePayload(Rule::Type type, const scl2::bytearray& payload)
         case Rule::Type::SidRule:
         case Rule::Type::ParameterRule:
         case Rule::Type::ParametersRule:
-        case Rule::Type::CustomScriptRule: {
+        case Rule::Type::CallerPathRule:
+        case Rule::Type::DateRule:
+        case Rule::Type::DateTimeRule:
+        case Rule::Type::FileTimeRule:
+        case Rule::Type::TimeRule: {
             return payload.toStdString();
         }
+        case Rule::Type::PermissionRule:
+        case Rule::Type::ArgumentCountRule:
         case Rule::Type::SessionRule:
             return std::to_string(payload.as<unsigned int>());
-        case Rule::Type::VoteRule:
-            return std::to_string(payload.as<int>());
+        case Rule::Type::CompanionHashRule:
+            return payload.subarr(32).toStdString() + "  SHA-256 " + payload.subarr(0, 32).toHex();
+        case Rule::Type::CallerPublisherRule:
         case Rule::Type::HashRule:
-            return payload.toHex();
         case Rule::Type::DigitalSignatureRule:
-            return "";
+            return payload.toHex();
         case Rule::Type::Constant:
             return payload.empty() ? "" : payload.toHex();
         default:
@@ -318,17 +294,14 @@ std::vector<std::pair<std::string, Rule::EType>> getAvailableETypes(Rule::Type t
 {
     std::vector<std::pair<std::string, Rule::EType>> avtypes;
 
+    if (type == Rule::Type::CompanionHashRule || type == Rule::Type::DigitalSignatureRule || type == Rule::Type::CallerPublisherRule || type == Rule::Type::Constant || type == Rule::Type::HashRule || type == Rule::Type::SidRule) return {{"Equal", Rule::EType::Equal}};
+
     static const std::map<Rule::EType, std::string> allTypes = {
         {Rule::EType::Equal, "Equal"},
-        {Rule::EType::NotEqual, "NotEqual"},
         {Rule::EType::Contains, "Contains"},
-        {Rule::EType::NotContains, "NotContains"},
         {Rule::EType::BeginWith, "BeginWith"},
-        {Rule::EType::NotBeginWith, "NotBeginWith"},
         {Rule::EType::EndWith, "EndWith"},
-        {Rule::EType::NotEndWith, "NotEndWith"},
         {Rule::EType::RegexMatch, "RegexMatch"},
-        {Rule::EType::RegexNotMatch, "RegexNotMatch"},
         {Rule::EType::Greater, "Greater"},
         {Rule::EType::GreaterEqual, "GreaterEqual"},
         {Rule::EType::Less, "Less"},
@@ -342,17 +315,15 @@ std::vector<std::pair<std::string, Rule::EType>> getAvailableETypes(Rule::Type t
         String = 0,
         Numeric = 1,
         MultipleKeys = 2,
-        Bytes = 3
     };
 
     static const std::map<TypeCategory, std::vector<Rule::EType>> categoryMap = {
-        {String, {Rule::EType::Equal, Rule::EType::NotEqual, Rule::EType::Contains, Rule::EType::NotContains,
-                    Rule::EType::BeginWith, Rule::EType::NotBeginWith, Rule::EType::EndWith, Rule::EType::NotEndWith,
-                    Rule::EType::RegexMatch, Rule::EType::RegexNotMatch}},
-        {Numeric, {Rule::EType::Equal, Rule::EType::NotEqual, Rule::EType::Greater, Rule::EType::GreaterEqual,
+        {String, {Rule::EType::Equal, Rule::EType::Contains,
+                    Rule::EType::BeginWith, Rule::EType::EndWith,
+                    Rule::EType::RegexMatch}},
+        {Numeric, {Rule::EType::Equal, Rule::EType::Greater, Rule::EType::GreaterEqual,
                     Rule::EType::Less, Rule::EType::LessEqual}},
         {MultipleKeys, {Rule::EType::NoneMatches, Rule::EType::AllMatches, Rule::EType::AnyMatches}},
-        {Bytes, {Rule::EType::Equal, Rule::EType::NotEqual}}
     };
 
     auto _get = [&](TypeCategory cat) {
@@ -363,9 +334,9 @@ std::vector<std::pair<std::string, Rule::EType>> getAvailableETypes(Rule::Type t
 
     
     if ( // Numeric types
-        type == Rule::Type::SidRule || type == Rule::Type::SessionRule ||
+        type == Rule::Type::PermissionRule || type == Rule::Type::SessionRule ||
         (type >= Rule::Type::DateRule && type <= Rule::Type::FileTimeRule) ||
-        type == Rule::Type::VoteRule
+        type == Rule::Type::ArgumentCountRule
     ) {
         return _get(Numeric), avtypes;
 
@@ -373,20 +344,6 @@ std::vector<std::pair<std::string, Rule::EType>> getAvailableETypes(Rule::Type t
         type == Rule::Type::ParametersRule
     ) {
         return _get(MultipleKeys), avtypes; // This is not fully implemented.
-
-    } else if ( // string-based types without evaluation-type
-        type == Rule::Type::CustomScriptRule ||
-        type == Rule::Type::DigitalSignatureRule ||
-        type == Rule::Type::Constant
-    ) {
-        // These types does not have EType, since they have fixed behavior.
-        // This would disable the EType selection in the UI.
-        return avtypes; // Return empty list.
-
-    } else if( // Bytes-based type, which only supports equal/not-equal.
-        type == Rule::Type::HashRule
-    ) {
-        return _get(Bytes), avtypes;
 
     } else {
         // The rest are string-based types.

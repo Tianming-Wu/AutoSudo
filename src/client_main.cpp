@@ -486,7 +486,9 @@ int wmain(int argc, wchar_t** argv) {
     // 初始化日志
     logt::claim("AutoSudo");
     LOGT_LOCAL("main");
+#ifdef _DEBUG
     logt::addfile(platform::executable_dir()/"autosudo.log", true);
+#endif
 
     // GUI 版本不需要命令行输出，不使用 stdcout
     // 修改：不再使用以保证输出被完全转移

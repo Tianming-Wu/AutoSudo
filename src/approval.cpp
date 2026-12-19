@@ -1,7 +1,11 @@
 #include "approval.hpp"
 
 #include <algorithm>
+#include <windows.h>
 #include <functional>
+#include <iomanip>
+#include <sstream>
+#include <SharedCppLib2/windigisign.hpp>
 #include <fstream>
 #include <chrono>
 #include <cstring>
@@ -15,6 +19,7 @@
 #include <SharedCppLib2/sha256.hpp>
 #include <SharedCppLib2/string.hpp>
 #include <SharedCppLib2/xkeydb.hpp>
+#include <SharedCppLib2/fileio.hpp>
 
 #include "authlib.hpp"
 #include "keyvault.hpp"
@@ -23,101 +28,39 @@ SINGLE_INSTANCE_IMPL(ApprovalEngine);
 
 namespace {
 
-// The field values the engine defines. A rule arrives from outside either way - off the
-// control channel, or out of the database - so both paths are checked against these.
-// An unchecked value is not harmless: evaluate() throws on an unknown type, and a rule
-// that allows a level with no token behind it decides who may run as what.
+using Type = ApprovalRule::Type;
+using Op = ApprovalRule::EType;
+using Match = ApprovalRule::Match;
 
-bool isKnownRuleType(ApprovalRule::Type type)
+const char* timeFormat(Type type)
 {
-    switch(type) {
-    case ApprovalRule::Type::Constant:
-    case ApprovalRule::Type::DirectoryRule:
-    case ApprovalRule::Type::FullPathRule:
-    case ApprovalRule::Type::ExecutableNameRule:
-    case ApprovalRule::Type::StartupDirectoryRule:
-    case ApprovalRule::Type::SidRule:
-    case ApprovalRule::Type::SessionRule:
-    case ApprovalRule::Type::ParameterRule:
-    case ApprovalRule::Type::ParametersRule:
-    case ApprovalRule::Type::CustomScriptRule:
-    case ApprovalRule::Type::DateRule:
-    case ApprovalRule::Type::TimeRule:
-    case ApprovalRule::Type::DateTimeRule:
-    case ApprovalRule::Type::FileTimeRule:
-    case ApprovalRule::Type::HashRule:
-    case ApprovalRule::Type::VoteRule:
-    case ApprovalRule::Type::DigitalSignatureRule:
-        return true;
-    default:
-        return false;
+    if (type == Type::DateRule) return "%Y-%m-%d";
+    if (type == Type::TimeRule) return "%H:%M:%S";
+    return "%Y-%m-%d %H:%M:%S";
+}
+
+template<class T> bool compare(const T& actual, const T& value, Op op)
+{
+    switch (op) {
+    case Op::Equal: return actual == value;
+    case Op::Greater: return actual > value;
+    case Op::GreaterEqual: return actual >= value;
+    case Op::Less: return actual < value;
+    case Op::LessEqual: return actual <= value;
+    default: throw std::logic_error("Invalid comparison");
     }
 }
 
-bool isKnownRuleEType(ApprovalRule::EType etype)
+bool numeric(Op op)
 {
-    switch(etype) {
-    case ApprovalRule::EType::Equal:
-    case ApprovalRule::EType::NotEqual:
-    case ApprovalRule::EType::Contains:
-    case ApprovalRule::EType::NotContains:
-    case ApprovalRule::EType::BeginWith:
-    case ApprovalRule::EType::NotBeginWith:
-    case ApprovalRule::EType::EndWith:
-    case ApprovalRule::EType::NotEndWith:
-    case ApprovalRule::EType::RegexMatch:
-    case ApprovalRule::EType::RegexNotMatch:
-    case ApprovalRule::EType::Greater:
-    case ApprovalRule::EType::GreaterEqual:
-    case ApprovalRule::EType::Less:
-    case ApprovalRule::EType::LessEqual:
-    case ApprovalRule::EType::NoneMatches:
-    case ApprovalRule::EType::AllMatches:
-    case ApprovalRule::EType::AnyMatches:
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool isKnownRuleAction(ApprovalRule::Action action)
-{
-    switch(action) {
-    case ApprovalRule::Action::Approve:
-    case ApprovalRule::Action::Deny:
-    case ApprovalRule::Action::Bypass:
-    case ApprovalRule::Action::VoteUp:
-    case ApprovalRule::Action::VoteDown:
-    case ApprovalRule::Action::RequestConfirmation:
-        return true;
-    default:
-        return false;
-    }
-}
-
-// Only the levels that have a token behind them can be allowed.
-bool isKnownAllowUpTo(PermissionLevel level)
-{
-    switch(level) {
-    case PermissionLevel::User:
-    case PermissionLevel::Admin:
-    case PermissionLevel::System:
-        return true;
-    default:
-        return false;
-    }
+    return op == Op::Equal || (op >= Op::Greater && op <= Op::LessEqual);
 }
 
 // The first bytes of a rule database, followed by the format version and the rule count.
 // Without it, a file written by an older service would be read as if the current layout
 // applied, and every field after the first would mean something else.
 constexpr char databaseMagic[] = "ASRD";
-constexpr uint16_t databaseFormatVersion = 2;
-
-// The file the rules live in, and the file holding the key that authenticates it. Both sit
-// next to the service.
-constexpr const char* kDatabaseFileName = "rules.db";
-constexpr const char* kKeyFileName = "rules.key";
+constexpr uint16_t databaseFormatVersion = 4;
 
 // The database holds one entry: the engine, exactly as ApprovalEngine::dump() writes it.
 // Rules are a policy as a whole - half of one is not a policy - so the whole thing is
@@ -129,341 +72,204 @@ constexpr std::string_view kEngineKey = "engine";
 // service time on every start.
 constexpr uint32_t kKdfIterations = 1000;
 
-// Move a file that could not be parsed out of the way, so a later save does not write
-// over it, and so it is still there for whoever wants to look at it.
-void quarantineFile(const fs::path &filePath)
+fs::path companionPath(const scl2::bytearray& payload)
 {
-    LOGT_LOCAL("quarantineFile");
+    if (payload.size() <= 32) throw std::invalid_argument("Missing companion path");
+    const auto raw = payload.subarr(32).toStdString();
+    const auto path = scl2::str_to_wstr(raw);
+    if (path.size() < 4 || path[1] != L':' || path[2] != L'\\' ||
+        path.find_first_of(L":/*?\"<>|", 2) != std::wstring::npos ||
+        path.find(L'\0') != std::wstring::npos || scl2::wstr_to_str(path) != raw ||
+        !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')))
+        throw std::invalid_argument("Expected an absolute local companion file path");
+    fs::path file(path);
+    for (const auto& part : file.relative_path())
+        if (part.empty() || part.native().back() == L'.' || part.native().back() == L' ')
+            throw std::invalid_argument("Invalid companion file path component");
+    return file;
+}
 
-    const fs::path target = filePath.wstring() + L".invalid";
-
-    std::error_code ec;
-    fs::remove(target, ec);
-    ec.clear();
-
-    fs::rename(filePath, target, ec);
-    if(ec) {
-        logt.error() << "Failed to move the unreadable file aside: " << target << ", " << ec.message();
-        return;
+std::optional<scl2::bytearray> hashFile(const fs::path& file, bool companion)
+{
+    if (companion) {
+        auto path = file.root_path();
+        if (GetDriveTypeW(path.c_str()) != DRIVE_FIXED) return {};
+        for (const auto& part : file.relative_path()) {
+            path /= part;
+            auto attrs = GetFileAttributesW(path.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return {};
+        }
     }
-
-    logt.warn() << "The unreadable file was kept as: " << target;
+    std::ifstream input(file, std::ios::binary);
+    if (!input) return {};
+    scl2::sha256::stream_type hash;
+    scl2::bytearray block(size_t{65536});
+    while (input.read(reinterpret_cast<char*>(block.data()), block.size())) hash.update(block);
+    if (!input.eof() || input.bad()) return {};
+    if (input.gcount()) hash.update(block.subarr(0, input.gcount()));
+    return hash.end();
 }
 
 } // namespace
 
-bool ApprovalRule::evaluate(const ApprovalRequest &request) const
+void ApprovalRule::validate() const
 {
-    LOGT_LOCAL("ApprovalRule::evaluate");
-
-    switch(type) {
-    case Type::Constant:                return true; // Always matches
-    case Type::DirectoryRule:           return __str_e_evaluate(scl2::wstr_to_str(request.executable.parent_path().wstring()));
-    case Type::FullPathRule:            return __str_e_evaluate(scl2::wstr_to_str(request.executable.wstring()));
-    case Type::ExecutableNameRule:      return __str_e_evaluate(scl2::wstr_to_str(request.executable.filename().wstring()));
-    case Type::StartupDirectoryRule:    return __str_e_evaluate(scl2::wstr_to_str(request.startupDirectory.wstring()));
-    case Type::HashRule:                return __hash_fs_evaluate(request.executable);
-    case Type::SidRule:                 return false;
-    case Type::SessionRule:             return false;
-    case Type::ParameterRule:           return false;
-    case Type::ParametersRule:          return false;
-    // case Type::EnvironmentVariableRule: // Removed support
-    case Type::CustomScriptRule:        return __time_evaluate();
-    case Type::DateRule:                return __time_evaluate();
-    case Type::TimeRule:                return __time_evaluate();
-    case Type::DateTimeRule:            return __time_evaluate();
-    case Type::FileTimeRule:            return __filetime_evaluate(request.executable);
-    case Type::DigitalSignatureRule:    return __digsig_evaluate(request.executable);
-
-    case Type::VoteRule: // Voterule should not be here.
-    default: {
-        logt.error() << "Unknown rule type: " << static_cast<int>(type);
-        throw std::logic_error("Unknown rule type");
-    }
-    }
-}
-
-bool ApprovalRule::operator==(const ApprovalRule &other) const
-{
-    return type == other.type && etype == other.etype && action == other.action && payload == other.payload;
-}
-
-bool ApprovalRule::__str_e_evaluate(const std::string &str) const
-{
-    LOGT_LOCAL("ApprovalRule::__str_e_evaluate");
-
-    switch(etype) {
-    case EType::Equal:
-        return str == payload.toStdString();
-    case EType::NotEqual:
-        return str != payload.toStdString();
-    case EType::Contains:
-        return str.find(payload.toStdString()) != std::string::npos;
-    case EType::NotContains:
-        return str.find(payload.toStdString()) == std::string::npos;
-    case EType::BeginWith:
-        return str.rfind(payload.toStdString(), 0) == 0;
-    case EType::NotBeginWith:
-        return str.rfind(payload.toStdString(), 0) != 0;
-    case EType::EndWith: {
-        if(str.size() < payload.size()) return false;
-        return str.compare(str.size() - payload.size(), payload.size(), payload.toStdString()) == 0;
-    }
-    case EType::NotEndWith: {
-        if(str.size() < payload.size()) return true;
-        return str.compare(str.size() - payload.size(), payload.size(), payload.toStdString()) != 0;
-    }
-    case EType::RegexMatch:
-        return __regex_evaluate(str);
-    case EType::RegexNotMatch:
-        return !__regex_evaluate(str);
-    default:
-        logt.error() << "__str_e_evaluate called with invalid etype: " << static_cast<int>(etype);
-        throw std::logic_error("__str_e_evaluate called with non-string etype");
-    }
-}
-
-bool ApprovalRule::__val_e_evaluate(int val) const
-{
-    LOGT_LOCAL("ApprovalRule::__val_e_evaluate");
-
-    int pval = payload.as<int>();
-    switch(etype) {
-    case EType::Greater:
-        return val > pval;
-    case EType::GreaterEqual:
-        return val >= pval;
-    case EType::Less:
-        return val < pval;
-    case EType::LessEqual:
-        return val <= pval;
-    case EType::Equal: // Reused
-        return val == pval;
-    case EType::NotEqual:
-        return val != pval;
-    default:
-        logt.error() << "__val_e_evaluate called with invalid etype: " << static_cast<int>(etype);
-        throw std::logic_error("__val_e_evaluate called with non-numeric etype");
-    }
-}
-
-bool ApprovalRule::__regex_evaluate(const std::string &str) const
-{
-    LOGT_LOCAL("__regex_evaluate");
-
-    std::regex re(payload.toStdString());
-    if(etype == EType::RegexMatch) {
-        return std::regex_match(str, re);
-    } else if(etype == EType::RegexNotMatch) {
-        return !std::regex_match(str, re);
-    } else {
-        logt.error() << "__regex_evaluate called with invalid etype: " << static_cast<int>(etype);
-        throw std::logic_error("__regex_evaluate called with non-regex etype"); // fail the top-level evaluation.
-    }
-}
-
-bool ApprovalRule::__hash_fs_evaluate(const fs::path &path) const
-{
-    if(!fs::exists(path)) return false; // If the file doesn't exist, we can't say it matches the hash.
-    
-    std::ifstream ifs(path, std::ios::binary);
-    if(!ifs.is_open()) return false;
-
-    scl2::bytearray content;
-    if(!content.readAllFromStream(ifs)) return false;
-    
-    scl2::bytearray actualSha = scl2::sha256::hash(content);
-    return actualSha == payload;
-}
-
-bool ApprovalRule::__time_evaluate() const
-{
-    LOGT_LOCAL("ApprovalRule::__time_evaluate");
-
-    std::chrono::system_clock::time_point now = std::chrono::system_clock::now();
-    // Payload is also a time_point
-    std::chrono::system_clock::time_point target = payload.as<std::chrono::system_clock::time_point>();
-
-    switch(type) {
+    auto require = [](bool ok) {
+        if (!ok) throw std::invalid_argument("Invalid condition, operator or value");
+    };
+    require(payload.size() <= limits::maxRulePayloadBytes);
+    require(action == Action::Approve || action == Action::Deny || action == Action::RequestConfirmation);
+    require(allowUpTo >= PermissionLevel::User && allowUpTo <= PermissionLevel::System);
+    switch (type) {
+    case Type::CompanionHashRule:
+        require(etype == Op::Equal);
+        companionPath(payload);
+        return;
+    case Type::Constant:
+        require(etype == Op::Equal && payload.empty());
+        return;
+    case Type::DigitalSignatureRule:
+    case Type::CallerPublisherRule:
+    case Type::HashRule:
+        require(etype == Op::Equal && payload.size() == 32);
+        return;
+    case Type::SessionRule:
+    case Type::PermissionRule:
+    case Type::ArgumentCountRule:
+        require(numeric(etype) && payload.size() == sizeof(uint32_t));
+        if (type == Type::PermissionRule) require(payload.as<uint32_t>() <= 2);
+        return;
     case Type::DateRule:
-        // Compare only the date part
-        {
-            std::time_t now_c = std::chrono::system_clock::to_time_t(now);
-            std::tm now_tm;
-            localtime_s(&now_tm, &now_c);
-
-            std::time_t target_c = std::chrono::system_clock::to_time_t(target);
-            std::tm target_tm;
-            localtime_s(&target_tm, &target_c);
-
-            int now_date = now_tm.tm_year * 10000 + now_tm.tm_mon * 100 + now_tm.tm_mday;
-            int target_date = target_tm.tm_year * 10000 + target_tm.tm_mon * 100 + target_tm.tm_mday;
-
-            return __val_e_evaluate(now_date - target_date);
-        }
     case Type::TimeRule:
-        // Compare only the time part
-        {
-            std::time_t now_c = std::chrono::system_clock::to_time_t(now);
-            std::tm now_tm;
-            localtime_s(&now_tm, &now_c);
-
-            std::time_t target_c = std::chrono::system_clock::to_time_t(target);
-            std::tm target_tm;
-            localtime_s(&target_tm, &target_c);
-
-            int now_time = now_tm.tm_hour * 10000 + now_tm.tm_min * 100 + now_tm.tm_sec;
-            int target_time = target_tm.tm_hour * 10000 + target_tm.tm_min * 100 + target_tm.tm_sec;
-
-            return __val_e_evaluate(now_time - target_time);
-        }
     case Type::DateTimeRule:
-        // Compare the full datetime
-        return __val_e_evaluate(static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count() - std::chrono::duration_cast<std::chrono::seconds>(target.time_since_epoch()).count()));
-
-    default: {
-        logt.error() << "__time_evaluate called with invalid type: " << static_cast<int>(type);
-        throw std::logic_error("__time_evaluate called with non-time type");
+    case Type::FileTimeRule: {
+        require(numeric(etype));
+        const auto value = payload.toStdString();
+        std::tm time{};
+        std::istringstream input(value);
+        input >> std::get_time(&time, timeFormat(type));
+        require(!input.fail());
+        if (type != Type::TimeRule)
+            require(std::chrono::year_month_day{std::chrono::year(time.tm_year+1900),
+                std::chrono::month(time.tm_mon+1), std::chrono::day(time.tm_mday)}.ok());
+        std::ostringstream canonical;
+        canonical << std::put_time(&time, timeFormat(type));
+        require(canonical.str() == value && time.tm_sec < 60);
+        return;
     }
+    case Type::SidRule:
+        require(etype == Op::Equal && std::regex_match(payload.toStdString(), std::regex("S-1-[0-9]+(-[0-9]+)+")));
+        return;
+    case Type::ParametersRule:
+        require(etype == Op::AllMatches || etype == Op::AnyMatches || etype == Op::NoneMatches);
+        break;
+    case Type::FullPathRule:
+    case Type::DirectoryRule:
+    case Type::ExecutableNameRule:
+    case Type::StartupDirectoryRule:
+    case Type::CallerPathRule:
+    case Type::ParameterRule:
+        require(etype == Op::Equal || etype == Op::Contains || etype == Op::BeginWith ||
+                etype == Op::EndWith || etype == Op::RegexMatch);
+        break;
+    default: throw std::invalid_argument("Unsupported condition type");
     }
+    require(!payload.empty() && payload.toStdString().find('\0') == std::string::npos);
+    if (etype == Op::RegexMatch || type == Type::ParametersRule)
+        (void)std::regex(payload.toStdString());
 }
 
-bool ApprovalRule::__filetime_evaluate(const fs::path& path) const
+ApprovalRule ApprovalRule::create(Type type, EType etype, Action action, AllowUpTo level,
+                                   const scl2::bytearray& payload)
 {
-    LOGT_LOCAL("ApprovalRule::__filetime_evaluate");
-    // check the executable's last modified time against the target time in payload
+    ApprovalRule node;
+    node.type = type;
+    node.etype = etype;
+    node.action = action;
+    node.allowUpTo = level;
+    node.payload = payload;
+    node.uid = node.order = 0;
+    node.validate();
+    return node;
+}
 
-    if(!fs::exists(path)) return false; // If the file doesn't exist, we can't say it matches the time.
-
-    std::error_code ec;
-    auto ftime = fs::last_write_time(path, ec);
-    if(ec) {
-        logt.error() << "Failed to get last write time for path: " << path << ", error: " << ec.message();
-        return false;
+Match ApprovalRule::evaluate(const ApprovalRequest& request) const
+{
+    if (disabled) return Match::No;
+    auto finish = [this](bool matched) { return matched != negate ? Match::Yes : Match::No; };
+    try {
+        auto textMatch = [this](const std::string& actual) {
+            auto value = payload.toStdString();
+            switch (etype) {
+            case Op::Equal: return actual == value;
+            case Op::Contains: return actual.find(value) != std::string::npos;
+            case Op::BeginWith: return actual.starts_with(value);
+            case Op::EndWith: return actual.ends_with(value);
+            case Op::RegexMatch: return std::regex_match(actual, std::regex(value));
+            default: throw std::logic_error("Invalid string operator");
+            }
+        };
+        switch (type) {
+        case Type::Constant: return finish(true);
+        case Type::DirectoryRule: return finish(textMatch(scl2::wstr_to_str(request.executable.parent_path().wstring())));
+        case Type::FullPathRule: return finish(textMatch(scl2::wstr_to_str(request.executable.wstring())));
+        case Type::ExecutableNameRule: return finish(textMatch(scl2::wstr_to_str(request.executable.filename().wstring())));
+        case Type::StartupDirectoryRule: return request.startupDirectory.empty() ? Match::Error :
+            finish(textMatch(scl2::wstr_to_str(request.startupDirectory.wstring())));
+        case Type::CallerPathRule: return request.callerPath.empty() ? Match::Error : finish(textMatch(request.callerPath));
+        case Type::SidRule: return request.user_sid.empty() ? Match::Error : finish(textMatch(request.user_sid));
+        case Type::SessionRule: return request.session_id == 0xffffffff ? Match::Error :
+            finish(compare(request.session_id, payload.as<uint32_t>(), etype));
+        case Type::PermissionRule: return finish(compare(static_cast<uint32_t>(request.perm), payload.as<uint32_t>(), etype));
+        case Type::ArgumentCountRule: return finish(compare(static_cast<uint32_t>(request.arguments.size()), payload.as<uint32_t>(), etype));
+        case Type::ParameterRule:
+            for (const auto& arg : request.arguments)
+                if (textMatch(scl2::wstr_to_str(arg))) return finish(true);
+            return finish(false);
+        case Type::ParametersRule: {
+            std::regex pattern(payload.toStdString());
+            size_t count = 0;
+            for (const auto& arg : request.arguments)
+                if (std::regex_match(scl2::wstr_to_str(arg), pattern)) ++count;
+            if (etype == Op::AllMatches) return finish(count && count == request.arguments.size());
+            return finish(etype == Op::NoneMatches ? !count : count != 0);
+        }
+        case Type::CompanionHashRule:
+        case Type::HashRule: {
+            const bool extra = type == Type::CompanionHashRule;
+            auto digest = hashFile(extra ? companionPath(payload) : request.executable, extra);
+            if (!digest) return Match::Error;
+            return finish(*digest == payload.subarr(0, 32));
+        }
+        case Type::DigitalSignatureRule:
+        case Type::CallerPublisherRule: {
+            if (type == Type::CallerPublisherRule && request.callerPath.empty()) return Match::Error;
+            auto signer = scl2::windigisign::verified_publisher(type == Type::DigitalSignatureRule
+                ? request.executable.wstring() : scl2::str_to_wstr(request.callerPath));
+            // Absence of a trusted identity is never evidence for a negated approval.
+            if (!signer) return Match::Error;
+            return finish(std::memcmp(signer->data(), payload.data(), signer->size()) == 0);
+        }
+        case Type::DateRule:
+        case Type::TimeRule:
+        case Type::DateTimeRule:
+        case Type::FileTimeRule: {
+            using namespace std::chrono;
+            auto now = system_clock::now();
+            if (type == Type::FileTimeRule)
+                now = time_point_cast<system_clock::duration>(clock_cast<system_clock>(fs::last_write_time(request.executable)));
+            auto seconds = system_clock::to_time_t(now);
+            std::tm local{};
+            if (localtime_s(&local, &seconds)) return Match::Error;
+            std::ostringstream formatted;
+            formatted << std::put_time(&local, timeFormat(type));
+            return finish(compare(formatted.str(), payload.toStdString(), etype));
+        }
+        default: return Match::Error;
+        }
+    } catch (const std::exception&) {
+        return Match::Error;
     }
-
-    // Payload is a time_point
-    std::chrono::system_clock::time_point target = payload.as<std::chrono::system_clock::time_point>();
-    // They look almost the same, why the hell can't there be an conversion at all?
-    std::chrono::system_clock::time_point fileTime = *reinterpret_cast<std::chrono::system_clock::time_point*>(&ftime);
-    return __val_e_evaluate(static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(fileTime.time_since_epoch()).count()
-                            - std::chrono::duration_cast<std::chrono::seconds>(target.time_since_epoch()).count()));
-}
-
-bool ApprovalRule::__digsig_evaluate(const fs::path &path) const
-{
-    // In this case payload does nothing.
-
-    ///TODO: Later we might want to specific which signature is used.
-    return authlib::VerifyDigitalSignature(path);
-}
-
-// bool ApprovalRule::__env_evaluate(const ApprovalRequest& request) const
-// {
-//     LOGT_LOCAL("ApprovalRule::__env_evaluate");
-//     // This requires some special treatment.
-//     // This rule type only accepts regex as matching pattern.
-
-//     // struct env_var {
-//     //     std::string name;
-//     //     std::string value;
-//     // };
-
-//     std::regex pattern(payload.toStdString());
-
-//     // auto __match = [&](const env_var& ev) {
-//     //     std::string env_str = ev.name + "=" + ev.value;
-//     //     return std::regex_match(env_str, pattern);
-//     // };
-
-//     auto __match = [&](const std::wstring& ev) {
-//         return std::regex_match(platform::wstringToString(ev), pattern);
-//     };
-
-//     switch(etype) {
-//     case EType::NoneMatches:
-//         return std::none_of(request.environmentVariables.begin(), request.environmentVariables.end(), __match);
-//     case EType::AllMatches:
-//         return std::all_of(request.environmentVariables.begin(), request.environmentVariables.end(), __match);
-//     case EType::AnyMatches:
-//         return std::any_of(request.environmentVariables.begin(), request.environmentVariables.end(), __match);
-//     default:
-//         logt.error() << "__env_evaluate called with invalid etype: " << static_cast<int>(etype);
-//         throw std::logic_error("__env_evaluate called with non-env etype");
-//     }
-// }
-
-ApprovalRule ApprovalRule::create(Type type, EType etype, Action action, AllowUpTo allowUpTo, const scl2::bytearray &payload)
-{
-    // A rule carrying a value the engine does not define is a rule it cannot honour.
-    // Refusing here covers every way in, the control channel included.
-    if(!isKnownRuleType(type) || !isKnownRuleEType(etype) || !isKnownRuleAction(action)
-       || !isKnownAllowUpTo(allowUpTo)) {
-        throw std::invalid_argument("ApprovalRule::create: unknown rule field value");
-    }
-
-    if(payload.size() > limits::maxRulePayloadBytes) {
-        throw std::invalid_argument("ApprovalRule::create: payload exceeds the limit");
-    }
-
-    ApprovalRule rule;
-
-    rule.type = type;
-    rule.etype = etype;
-    rule.action = action;
-    rule.allowUpTo = allowUpTo;
-
-    rule.uid = 0; // uid will be assigned by the engine
-    rule.order = 0;
-    rule.payload = payload;
-
-    return rule;
-}
-
-ApprovalRule ApprovalRule::load(const scl2::bytearray &data)
-{
-    LOGT_LOCAL("ApprovalRule::load");
-    ApprovalRule rule;
-
-    // No read-pointer manipulation here, since we might just want to
-    // read a single chunk and leave the rest for other rules.
-    // In this way, a single file can be read in a row.
-
-    rule.type = data.read<Type>();
-    rule.etype = data.read<EType>();
-    rule.action = data.read<Action>();
-    rule.allowUpTo = data.read<AllowUpTo>();
-    rule.uid = data.read<apprule_uid_t>();
-    rule.order = data.read<order_t>();
-
-    // Explicit width: the payload length used to follow the machine word, so a database
-    // written by a 32-bit service could not be read by a 64-bit one.
-    const uint32_t payloadSize = data.read<uint32_t>();
-    if(payloadSize > limits::maxRulePayloadBytes)
-        throw std::runtime_error("ApprovalRule::load: payload exceeds the limit");
-    rule.payload = data.readBytes(payloadSize);
-
-    return rule;
-}
-
-scl2::bytearray ApprovalRule::dump(const ApprovalRule &rule)
-{
-    LOGT_LOCAL("ApprovalRule::dump");
-    scl2::bytearray data;
-
-    data.append(rule.type);
-    data.append(rule.etype);
-    data.append(rule.action);
-    data.append(rule.allowUpTo);
-    data.append(rule.uid);
-    data.append(rule.order);
-
-    // We haven't add the nested bytearray handling, so we need to
-    // manually append the size and content of the payload.
-    data.append(static_cast<uint32_t>(rule.payload.size()));
-    data.append(rule.payload);
-
-    return data;
 }
 
 ApprovalEngine::ApprovalEngine(bool autosave)
@@ -542,123 +348,199 @@ void ApprovalEngine::normalizeOrder()
     rules = std::move(normalized);
 }
 
+ApprovalEngine ApprovalEngine::draft() const
+{
+    ApprovalEngine edited(false, false);
+    edited.rules = rules;
+    return edited;
+}
+
+bool ApprovalEngine::commit(ApprovalEngine& edited)
+{
+    if (recovery || edited.manageSingleInstanceLifecycle || edited.autosave || !edited.save()) return false;
+    rules.swap(edited.rules);
+    return true;
+}
+
+namespace {
+RuleSet decodePolicy(const scl2::bytearray& data)
+{
+    scl2::bytearray header = data.readBytes(sizeof(databaseMagic) - 1);
+    if(std::memcmp(header.data(), databaseMagic, sizeof(databaseMagic) - 1) != 0) {
+        throw std::runtime_error("not an AutoSudo rule database, or an older format");
+    }
+
+    const uint16_t formatVersion = data.read<uint16_t>();
+    if (formatVersion != databaseFormatVersion)
+        throw std::runtime_error("Unsupported rule database. Import an export from the previous GUI.");
+    return RuleSet::load(data);
+}
+
+scl2::bytearray readAuthenticated(const fs::path& path)
+{
+    scl2::xkeydb::database db(path);
+    if (!db.valid() || !db.needsSecret() || !db.isEncrypted())
+        throw std::runtime_error("Missing or invalid encrypted rule database");
+    db.unlock(keyvault::acquire(false));
+    db.open(scl2::xkeydb::inst_config::NoImplicitSave);
+    scl2::variant stored;
+    if (!db.get(kEngineKey, stored)) throw std::runtime_error("Missing rule set");
+    return stored.as_bytearray();
+}
+
+ApprovalEngine readPolicy(const fs::path& path)
+{
+    return ApprovalEngine::load(readAuthenticated(path));
+}
+
+// Only use authenticated, fully framed records. A bad condition invalidates its entire
+// root. An ambiguous identity makes it impossible to prove which tree lost a condition.
+std::vector<RuleEntry> salvageTrees(const fs::path& path, ApprovalEngine& validator)
+{
+    auto entries = decodePolicy(readAuthenticated(path)).rules;
+    std::map<uint16_t, uint16_t> parents;
+    std::map<uint16_t, std::vector<RuleEntry>> branches;
+    for (const auto& r : entries)
+        if (!r.uid || !parents.emplace(r.uid, r.parentUid).second)
+            throw std::runtime_error("Ambiguous rule identities");
+    for (auto& r : entries) {
+        auto root = r.uid;
+        unsigned depth = 1;
+        while (parents.contains(root) && parents.at(root) && depth++ <= 32)
+            root = parents.at(root);
+        if (!parents.contains(root)) continue;
+        if (parents.at(root)) {
+            // A deep chain might still lead to a valid root. Never trim that root.
+            throw std::runtime_error("Cannot safely partition rule trees");
+        }
+        branches[root].push_back(std::move(r));
+    }
+    std::vector<RuleEntry> kept;
+    for (auto& [uid, branch] : branches) {
+        std::string error;
+        if (!validator.importRules(branch, error)) continue;
+        for (auto& r : branch) {
+            // A missing deny rule could otherwise turn a previously blocked request into an approval.
+            if (!r.parentUid && r.action == static_cast<uint32_t>(ApprovalRule::Action::Approve))
+                r.disabled = true;
+            kept.push_back(std::move(r));
+        }
+    }
+    if (kept.empty()) throw std::runtime_error("No intact rule trees");
+    return kept;
+}
+
+// Verify the staged file before replacing the last usable copy.
+void copyPolicy(const fs::path& from, const fs::path& to, const scl2::bytearray& expected)
+{
+    auto stage = to;
+    stage += ".stage";
+    fs::copy_file(from, stage, fs::copy_options::overwrite_existing);
+    if (ApprovalEngine::dump(readPolicy(stage)) != expected)
+        throw std::runtime_error("Rule snapshot changed during copy");
+    scl2::replaceFile(stage, to);
+}
+}
+
 bool ApprovalEngine::loadFile()
 {
     LOGT_LOCAL("ApprovalEngine::loadFile");
-
-    const fs::path filePath = platform::executable_dir() / "rules.db";
-
-    if(!fs::exists(filePath)) {
-        logt.info() << "Loaded 0 rules, rules.db not initialized.";
-        rules.clear();
-        return true;
+    const auto dir = authlib::dataDirectory();
+    const auto file = dir / "rules.db", backup = dir / "rules.recovery.db";
+    rules.clear();
+    recovery = partial = false;
+    if (!fs::exists(file) && !fs::exists(backup)) {
+        keyvault::acquire(true);
+        return save();
     }
-
-    // The database is authenticated, and it has to be opened as one before a single rule is
-    // read from it. Everything that can go wrong lands in the same place: a file that is not
-    // ours, one from an older build, one that somebody edited, a key that no longer matches.
-    // The file is kept aside and the service carries on with no rules, which asks the user
-    // about everything - the safe end of the scale.
     try {
-        scl2::xkeydb::database db(filePath);
-
-        if(!db.valid()) {
-            logt.error() << "The rules database cannot be used: "
-                         << scl2::xkeydb::database::describe(db.status());
-            quarantineFile(filePath);
-            rules.clear();
-            return false;
-        }
-
-        // This service always writes it with a secret, so a file without one is not ours,
-        // however valid it looks.
-        if(!db.needsSecret()) {
-            logt.error() << "The rules database is not authenticated, refusing it.";
-            quarantineFile(filePath);
-            rules.clear();
-            return false;
-        }
-
-        db.unlock(keyvault::acquire(platform::executable_dir() / kKeyFileName));
-        db.open();
-
-        scl2::variant stored;
-        if(!db.get(kEngineKey, stored)) {
-            logt.info() << "Loaded 0 rules, the database holds none.";
-            rules.clear();
-            return true;
-        }
-
-        ApprovalEngine loaded = ApprovalEngine::load(stored.as_bytearray());
-        rules = std::move(loaded.rules);
+        rules = readPolicy(file).rules;
     } catch (const std::exception& ex) {
-        logt.error() << "Failed to load " << filePath << ": " << ex.what();
-        quarantineFile(filePath);
-        rules.clear();
+        logt.error() << "Failed to load " << file << ": " << ex.what();
+        recovery = true;
+        try {
+            rules = readPolicy(backup).rules;
+            return true;
+        } catch (const std::exception& error) {
+            logt.error() << "Recovery snapshot unavailable: " << error.what();
+        }
+        try {
+            auto candidate = draft();
+            auto kept = salvageTrees(file, candidate);
+            std::string reason;
+            if (!candidate.importRules(kept, reason)) throw std::runtime_error(reason);
+            rules.swap(candidate.rules);
+            partial = true;
+            return true;
+        } catch (const std::exception& error) {
+            logt.error() << "No safe partial recovery: " << error.what();
+            return false;
+        }
+    }
+    // Seed or repair the snapshot even if there are no subsequent edits.
+    try {
+        copyPolicy(file, backup, dump(*this));
+    } catch (const std::exception& ex) {
+        logt.warn() << "Could not refresh recovery snapshot: " << ex.what();
+    }
+    return true;
+}
+
+bool ApprovalEngine::restore(const scl2::bytearray& digest)
+{
+    LOGT_LOCAL("ApprovalEngine::restore");
+    if (!recovery || digest != scl2::sha256::hash(RuleSet{listRules()}.dump())) return false;
+    try {
+        const auto dir = authlib::dataDirectory();
+        const auto file = dir / "rules.db";
+        if (fs::exists(file)) {
+            auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
+            fs::copy_file(file, dir / ("rules.damaged-" + std::to_string(stamp) + ".db"));
+        }
+        const auto backup = dir / "rules.recovery.db";
+        if (partial) {
+            const auto stage = dir / "rules.partial.stage";
+            fs::remove(stage);
+            {
+                scl2::xkeydb::database db(stage);
+                db.initialize();
+                db.lock(keyvault::acquire(false), scl2::xkeydb::cipher_algo::aes_cbc_256, kKdfIterations);
+                if (db.setValue(kEngineKey, scl2::variant(dump(*this))) != scl2::xkeydb::xkeydb_error::None)
+                    throw std::runtime_error("Cannot stage recovered trees");
+                db.save();
+            }
+            copyPolicy(stage, backup, dump(*this));
+            std::error_code ignored;
+            fs::remove(stage, ignored);
+        }
+        copyPolicy(backup, file, dump(*this));
+        recovery = partial = false;
+        return true;
+    } catch (const std::exception& ex) {
+        logt.error() << "Recovery failed: " << ex.what();
         return false;
     }
-
-    return true;
 }
 
 bool ApprovalEngine::save() const
 {
     LOGT_LOCAL("ApprovalEngine::save");
-
-    const fs::path filePath = platform::executable_dir() / "rules.db";
-    const fs::path bakPath = filePath.wstring() + L".bak";
-
-    if(rules.empty()) {
-        // No rules, remove the file.
-        std::error_code ec;
-
-        if(fs::exists(filePath)) {
-            fs::copy_file(filePath, bakPath, fs::copy_options::overwrite_existing, ec);
-            if(ec) {
-                logt.warn() << "Failed to backup approval rules file before remove: " << bakPath << ", error: " << ec.message();
-                ec.clear();
-            }
-        }
-
-        fs::remove(filePath, ec);
-        if(ec) {
-            logt.error() << "Failed to remove approval rules file: " << filePath << ", error: " << ec.message();
-            return false;
-        }
-        return true;   
-    }
+    if (recovery) return false;
 
     try {
-        const scl2::bytearray data = ApprovalEngine::dump(*this);
-        const scl2::secure_bytearray key = keyvault::acquire(platform::executable_dir() / kKeyFileName);
-
-        // A file that cannot be built on is moved aside first: initialize() refuses to write
-        // over anything, and that is the behaviour worth keeping - only a file that is
-        // already the shape of an empty database gets written to.
-        {
-            scl2::xkeydb::database probe(filePath);
-            if(probe.exists() && (!probe.valid() || !probe.needsSecret())) {
-                logt.error() << "Replacing an unusable rules database: "
-                             << scl2::xkeydb::database::describe(probe.status());
-                quarantineFile(filePath);
-            }
-        }
-
+        const fs::path filePath = authlib::dataDirectory() / "rules.db";
+        const auto data = ApprovalEngine::dump(*this);
+        const auto key = keyvault::acquire(false);
         scl2::xkeydb::database db(filePath);
-        if(!db.exists()) {
+        if (!db.exists()) {
             db.initialize();
-        }
-
-        if(!db.needsSecret()) {
-            // Only lock() brings a secret, and a database without one is one the next start
-            // has to refuse - so a new one gets its key before anything is written to it.
-            // cipher_algo::none is the point: the rules are authenticated, not encrypted.
-            db.lock(key, scl2::xkeydb::cipher_algo::none, kKdfIterations);
+            db.lock(key, scl2::xkeydb::cipher_algo::aes_cbc_256, kKdfIterations);
         } else {
+            if (!db.valid() || !db.needsSecret() || !db.isEncrypted())
+                throw std::runtime_error("Refusing to overwrite an unprotected database");
             db.unlock(key);
+            db.open(scl2::xkeydb::inst_config::NoImplicitSave);
         }
-
-        db.open();
         db.clear();
 
         const scl2::xkeydb::xkeydb_error set = db.setValue(kEngineKey, scl2::variant(data));
@@ -670,120 +552,76 @@ bool ApprovalEngine::save() const
         // save() replaces the file through a temporary one, so a failure here leaves the
         // previous database in place rather than half of a new one.
         db.save();
+        // The active write has committed. A backup failure must not roll back memory only.
+        try {
+            copyPolicy(filePath, filePath.parent_path() / "rules.recovery.db", data);
+        } catch (const std::exception& ex) {
+            logt.warn() << "Could not refresh recovery snapshot: " << ex.what();
+        }
     } catch (const std::exception& ex) {
-        logt.error() << "Failed to save " << filePath << ": " << ex.what();
+        logt.error() << "Failed to save rules.db: " << ex.what();
         return false;
     }
 
     return true;
 }
 
-ApprovalResult ApprovalEngine::_evaluate(const ApprovalRequest& request) const
+ApprovalResult ApprovalEngine::_evaluate(const ApprovalRequest& request, bool trace) const
 {
-    LOGT_LOCAL("ApprovalEngine::evaluate");
-
-    // This is the core function that evaluates all the rules and returns the final result.
-
-    // Default to RequestConfirmation
-    ApprovalResult result;
+    ApprovalResult result{};
     result.result = ApprovalResultId::RequestConfirmation;
     result.allowUpTo = PermissionLevel::User;
-    result.reason = std::nullopt;
-
-    // Note: Combinition logic is currently available in the form of VoteRule.
-
-    // Default is bypass and allow up to administrator.
-    if(rules.empty()) {
-        logt.info() << "No rules defined, default to approve with admin permission.";
-
-        result.result = ApprovalResultId::Approved;
-        result.allowUpTo = PermissionLevel::Admin;
+    if (recovery) {
+        result.reason = "Recovery mode: automatic decisions suspended";
         return result;
     }
+    std::map<uint16_t, std::vector<const ApprovalRule*>> children;
+    for (const auto& [_, node] : rules) children[node.parentUid].push_back(&node);
 
-    // Update: check the request.requestedPermissionLevel, and treat the rules with insufficient allowUpTo as not matched.
-
-    std::map<apprule_uid_t, bool> ruleResults; // Cache the results of rules
-    int voteScore = 0; // For VoteRules
-    bool complete = false; // Whether we have a complete decision (Approve/Deny/RequestConfirmation)
-
-    auto _action = [&](const ApprovalRule& rule) {
-        switch(rule.action) {
-        case ApprovalRule::Action::Approve:
-            result.result = ApprovalResultId::Approved;
-            result.allowUpTo = rule.allowUpTo;
-            complete = true; break; // Approve/Deny comes with highest proiority
-        case ApprovalRule::Action::Deny:
-            result.result = ApprovalResultId::Denied;
-            result.allowUpTo = PermissionLevel::NotFound;
-            complete = true; break;
-        case ApprovalRule::Action::RequestConfirmation:
-            // Keep the default result, which is RequestConfirmation
-            result.allowUpTo = rule.allowUpTo;
-            complete = true; break;
-        case ApprovalRule::Action::VoteUp:
-            voteScore += 1;
-            break;
-        case ApprovalRule::Action::VoteDown:
-            voteScore -= 1;
-            break;
-        case ApprovalRule::Action::Bypass:
-            // Do nothing, just ignore this rule.
-            break;
-        default:
-            logt.warn() << "Invalid action in rule uid " << rule.uid << ": " << static_cast<int>(rule.action);
-            // throw std::logic_error("Invalid action in rule"); // fail the top-level evaluation.
-            break; // Ignore invalid action, treat it as Bypass.
+    bool mismatch = false;
+    auto visit = [&](auto&& self, const ApprovalRule& node, bool identified) -> Match {
+        auto own = node.evaluate(request);
+        if (trace) result.trace.push_back("#" + std::to_string(node.uid) +
+            (node.disabled ? " disabled" : own == Match::Yes ? " match" : own == Match::No ? " no match" : " error"));
+        // An unrelated hash-only rule normally fails for every other executable.
+        if (identified && (node.type == Type::HashRule || node.type == Type::CompanionHashRule) && !node.negate && !node.disabled && own == Match::No)
+            mismatch = true;
+        if (own != Match::Yes) return own;
+        if (!node.negate && node.etype == Op::Equal &&
+            (node.type == Type::FullPathRule || node.type == Type::ExecutableNameRule))
+            identified = true;
+        auto branch = children.find(node.uid);
+        if (branch == children.end()) return Match::Yes;
+        for (auto child : branch->second) {
+            auto sub = self(self, *child, identified);
+            if (sub != Match::No) return sub;
         }
+        return Match::No; // Also applies when every child was disabled.
     };
 
-    try {
-
-        for(const auto &[order, rule] : rules) {
-            bool ruleMatch = rule.evaluate(request);
-
-            // If the rule's allowUpTo is less than the requested level, we treat it as not matched.
-            ruleMatch = ruleMatch && (rule.allowUpTo >= request.perm);
-
-            ruleResults[rule.uid] = ruleMatch;
-
-            if(ruleMatch) {
-                // Special treatment for VoteRule:
-                if(rule.type == ApprovalRule::Type::VoteRule) {
-                    // Note: It is user's responsibility to set all
-                    // the VoteUp/VoteDown in front of the VoteRule
-                    // In order for them to work.
-
-                    bool result = rule.__val_e_evaluate(voteScore);
-
-                    if(result) {
-                        _action(rule);
-                        complete = true;
-                    }
-                } else {
-                    _action(rule);  
-                }
-    
-                if(complete) break; // If we already have a complete decision, no need to evaluate further rules.
+    for (auto root : children[0]) {
+        mismatch = false;
+        auto match = visit(visit, *root, false);
+        if (match == Match::No) {
+            if (mismatch && root->action == ApprovalRule::Action::Approve) result.hashMismatch = true;
+            continue;
+        }
+        result.matchedUid = root->uid;
+        if (match == Match::Error) {
+            result.result = ApprovalResultId::Fail;
+            result.reason = "Could not evaluate rule #" + std::to_string(root->uid);
+        } else if (root->action == ApprovalRule::Action::Deny) {
+            result.result = ApprovalResultId::Denied;
+        } else if (root->action == ApprovalRule::Action::Approve) {
+            result.allowUpTo = root->allowUpTo;
+            if (request.perm <= root->allowUpTo) result.result = ApprovalResultId::Approved;
+            else {
+                result.insufficientLevel = true;
+                result.reason = "Requested permission exceeds the rule limit";
             }
         }
-
-    } catch(const std::exception &ex) {
-        logt.error() << "Exception during approval evaluation: " << ex.what();
-        result.result = ApprovalResultId::Fail;
-        result.allowUpTo = PermissionLevel::NotFound;
-        result.reason = std::string("Exception during evaluation: ") + ex.what();
+        break;
     }
-
-    if(!complete) {
-        // If we do not have a complete decision after evaluating all rules
-        // We will later have a policy to determine the default behavior.
-        // For now, treat it as RequestConfirmation.
-        result.result = ApprovalResultId::RequestConfirmation;
-    }
-
-    logt.debug() << "Approval evaluation result: " << static_cast<int>(result.result) << ", allowUpTo: " << static_cast<int>(result.allowUpTo) << ", reason: " << (result.reason.has_value() ? *result.reason : "None");
-
     return result;
 }
 
@@ -792,6 +630,8 @@ apprule_uid_t ApprovalEngine::create(ApprovalRule::Type type, ApprovalRule::ETyp
                             std::optional<order_t> insertAt)
 {
     LOGT_LOCAL("ApprovalEngine::create");
+    if (rules.size() >= limits::maxRules) throw std::length_error("Rule limit");
+    if (type == Type::CompanionHashRule) throw std::invalid_argument("Companion hashes require a path parent");
     ApprovalRule rule = ApprovalRule::create(type, etype, action, allowUpTo, payload);
 
     // Assign a uid to the rule. We simply use the smallest available integer.
@@ -863,8 +703,23 @@ bool ApprovalEngine::modify(apprule_uid_t uid, ApprovalRule::Type type, Approval
     }
 
     order_t oldOrder = it->second.order;
+    newRule.name = it->second.name;
+    newRule.parentUid = it->second.parentUid;
+    newRule.disabled = it->second.disabled;
+    newRule.negate = it->second.negate;
     newRule.uid = uid;
     newRule.order = oldOrder;
+    // A primitive edit must not invalidate a companion condition elsewhere in the tree.
+    if (type == Type::CompanionHashRule || it->second.type == Type::FullPathRule) {
+        auto candidate = listRules();
+        for (auto& r : candidate) if (r.uid == uid) {
+            r.type = static_cast<uint16_t>(type);
+            r.etype = static_cast<uint8_t>(etype);
+            r.payload = payload;
+        }
+        std::string reason;
+        if (!draft().importRules(candidate, reason)) return false;
+    }
     rules[oldOrder] = std::move(newRule);
 
     if (moveToOrder.has_value()) {
@@ -885,7 +740,14 @@ bool ApprovalEngine::remove(apprule_uid_t uid)
     if(it == rules.end()) {
         return false; // No such rule
     }
-    rules.erase(it);
+    std::set<uint16_t> removed{uid};
+    bool changed;
+    do {
+        changed = false;
+        for (const auto& [_, node] : rules)
+            if (removed.contains(node.parentUid)) changed |= removed.insert(node.uid).second;
+    } while (changed);
+    std::erase_if(rules, [&](const auto& pair) { return removed.contains(pair.second.uid); });
     normalizeOrder();
 
     if(autosave && !save()) logt.error() << "Failed to save approval rules after removal. Data may be lost.";
@@ -977,7 +839,8 @@ bool ApprovalEngine::importRules(const std::vector<RuleEntry> &incoming, std::st
                      [](const RuleEntry& left, const RuleEntry& right) { return left.order < right.order; });
 
     RuleMap imported;
-    std::set<apprule_uid_t> seenUids;
+    std::map<uint16_t, uint16_t> parents;
+    std::set<uint16_t> positions;
     order_t order = 1;
 
     try {
@@ -987,7 +850,10 @@ bool ApprovalEngine::importRules(const std::vector<RuleEntry> &incoming, std::st
                 return false;
             }
 
-            if(!seenUids.insert(entry.uid).second) {
+            if (!entry.order || !positions.insert(entry.order).second || entry.name.size() > 256 ||
+                entry.name.find('\0') != std::string::npos)
+                throw std::invalid_argument("Invalid rule name or duplicate/zero order");
+            if(!parents.emplace(entry.uid, entry.parentUid).second) {
                 reason = "two rules with uid " + std::to_string(entry.uid);
                 return false;
             }
@@ -1002,10 +868,32 @@ bool ApprovalEngine::importRules(const std::vector<RuleEntry> &incoming, std::st
                 entry.allowUpTo,
                 entry.payload);
 
+            rule.parentUid = entry.parentUid;
+            rule.name = entry.name;
+            rule.negate = entry.negate;
+            rule.disabled = entry.disabled;
             rule.uid = entry.uid;
             rule.order = order;
             imported.emplace(order, std::move(rule));
             ++order;
+        }
+        std::set<uint16_t> paths, companions;
+        for (const auto& [_, r] : imported) {
+            if (r.type == Type::FullPathRule && r.etype == Op::Equal && !r.negate) paths.insert(r.uid);
+            if (r.type == Type::CompanionHashRule) companions.insert(r.uid);
+        }
+        for (auto [uid, parent] : parents) {
+            bool identified = false;
+            unsigned depth = 1;
+            while (parent) {
+                if (parent == uid || ++depth > 32)
+                    throw std::invalid_argument("Cyclic rule tree or depth greater than 32");
+                if (!parents.contains(parent)) throw std::invalid_argument("Missing parent rule");
+                identified |= paths.contains(parent);
+                parent = parents.at(parent);
+            }
+            if (companions.contains(uid) && !identified)
+                throw std::invalid_argument("Companion hash requires an exact target path ancestor");
         }
     } catch(const std::exception& ex) {
         reason = ex.what();
@@ -1031,6 +919,10 @@ std::vector<RuleEntry> ApprovalEngine::listRules() const
 
     for (const auto& [order, rule] : rules) {
         RuleEntry entry;
+        entry.name = rule.name;
+        entry.disabled = rule.disabled;
+        entry.negate = rule.negate;
+        entry.parentUid = rule.parentUid;
         entry.uid = rule.uid;
         entry.order = order;
         entry.type = static_cast<uint16_t>(rule.type);
@@ -1049,67 +941,18 @@ ApprovalEngine ApprovalEngine::load(const scl2::bytearray &data)
     LOGT_LOCAL("ApprovalEngine::load");
     ApprovalEngine engine(false, false);
 
-    scl2::bytearray header = data.readBytes(sizeof(databaseMagic) - 1);
-    if(std::memcmp(header.data(), databaseMagic, sizeof(databaseMagic) - 1) != 0) {
-        throw std::runtime_error("not an AutoSudo rule database, or an older format");
-    }
-
-    const uint16_t formatVersion = data.read<uint16_t>();
-    if(formatVersion != databaseFormatVersion) {
-        throw std::runtime_error("rule database format " + std::to_string(formatVersion)
-                                 + ", this build writes " + std::to_string(databaseFormatVersion));
-    }
-
-    const uint32_t ruleCount = data.read<uint32_t>();
-    if(ruleCount > limits::maxRules) {
-        throw std::runtime_error("rule database holds more rules than the limit allows");
-    }
-
-    logt.debug() << "Loading ApprovalEngine, expecting " << ruleCount << " rules";
-
-    for(uint32_t i = 0; i < ruleCount; ++i) {
-        ApprovalRule rule = ApprovalRule::load(data);
-
-        // A rule the engine cannot interpret is dropped rather than carried: it would
-        // either be ignored at evaluation time, or take the whole evaluation down.
-        if(!isKnownRuleType(rule.type) || !isKnownRuleEType(rule.etype)
-           || !isKnownRuleAction(rule.action) || !isKnownAllowUpTo(rule.allowUpTo)) {
-            logt.error() << "Dropping rule uid " << rule.uid << ": it carries a field value this build does not define.";
-            continue;
-        }
-
-        engine.rules.emplace(rule.order, std::move(rule));
-    }
-
-    logt.debug() << "Loaded " << engine.rules.size() << " rules";
-
-    // Post a warning if there are still remaining data.
-    if(data.remaining() > 0) {
-        logt.warn() << "ApprovalEngine::load: " << data.remaining() << " bytes of data remaining after loading all rules. This may indicate malformed data.";
-    }
-
+    auto entries = decodePolicy(data);
+    std::string reason;
+    if (!engine.importRules(entries.rules, reason)) throw std::runtime_error(reason);
     return engine;
 }
 
-scl2::bytearray ApprovalEngine::dump(const ApprovalEngine &engine)
+scl2::bytearray ApprovalEngine::dump(const ApprovalEngine& engine)
 {
-    LOGT_LOCAL("ApprovalEngine::dump");
     scl2::bytearray data;
-
-    // The engine header.
     data.append(reinterpret_cast<const std::byte*>(databaseMagic), sizeof(databaseMagic) - 1);
     data.append<uint16_t>(databaseFormatVersion);
-
-    data.append(static_cast<uint32_t>(engine.rules.size()));
-
-    for(const auto &[order, rule] : engine.rules)
-        {
-            data.append(ApprovalRule::dump(rule));
-        }
-
-    logt.debug() << "Dumped ApprovalEngine, " << engine.rules.size()
-        << " rules, total " << prettySize(data.size());
-
+    data.append(RuleSet{engine.listRules()}.dump());
     return data;
 }
 
@@ -1124,9 +967,5 @@ ApprovalRequest protToRequest(const AutoSudoRequest &ctx)
     req.perm = ctx.requestedPermissionLevel;
 
     req.session_id = ctx.targetSessionId;
-    // req.user_sid = ctx.useCurrentSession ? ctx.userSid : 0; // If use current session, we can get the user SID from the system. Otherwise, we set it to 0, which is a special value that means "unknown user".
-
-    // req.environmentVariables = ctx.environmentVariables;
-
     return req;
 }

@@ -1,4 +1,5 @@
 #include "rule_client.hpp"
+#include <SharedCppLib2/sha256.hpp>
 
 #include <SharedCppLib2/pipe.hpp>
 #include <SharedCppLib2/logt.hpp>
@@ -94,7 +95,17 @@ std::vector<RuleEntry> RuleClient::listRules() {
     return std::vector<RuleEntry>();
 }
 
-bool RuleClient::listRules(std::vector<RuleEntry>& outRules) {
+bool RuleClient::restore(const std::vector<RuleEntry>& reviewed) {
+    RuleEngineOperationRequest op{};
+    op.op = RuleEngineOperation::Restore;
+    op.payload = scl2::sha256::hash(RuleSet{reviewed}.dump());
+    RuleEngineOperationResult result;
+    return sendOperation(op, result) && result.success;
+}
+
+bool RuleClient::listRules(std::vector<RuleEntry>& outRules, bool* recovery, bool* partial) {
+    if (partial) *partial = false;
+    if (recovery) *recovery = false;
     LOGT_LOCAL("RuleClient::listRules(out)");
 
     RuleEngineOperationRequest op;
@@ -102,6 +113,8 @@ bool RuleClient::listRules(std::vector<RuleEntry>& outRules) {
 
     RuleListResponse response;
     if (sendOperation(op, response)) {
+        if (partial) *partial = response.partial;
+        if (recovery) *recovery = response.recovery;
         outRules = std::move(response.rules);
         return true;
     }
@@ -110,7 +123,7 @@ bool RuleClient::listRules(std::vector<RuleEntry>& outRules) {
     return false;
 }
 
-bool RuleClient::importRules(const std::vector<RuleEntry>& rules) {
+bool RuleClient::importRules(const std::vector<RuleEntry>& rules, std::string* error, const std::vector<RuleEntry>* expected) {
     LOGT_LOCAL("RuleClient::importRules");
 
     RuleEngineOperationRequest op;
@@ -119,9 +132,29 @@ bool RuleClient::importRules(const std::vector<RuleEntry>& rules) {
     RuleSet set;
     set.rules = rules;
     op.payload = set.dump();
+    if (expected) op.expectedDigest = scl2::sha256::hash(RuleSet{*expected}.dump());
 
     RuleEngineOperationResult result;
-    return sendOperation(op, result) && result.success;
+    if (!sendOperation(op, result)) {
+        if (error) *error = "Could not reach the service control channel.";
+        return false;
+    }
+    if (error) *error = result.message;
+    return result.success;
+}
+
+bool RuleClient::evaluate(const AutoSudoRequest& request, std::string& report)
+{
+    RuleEngineOperationRequest op;
+    op.op = RuleEngineOperation::Evaluate;
+    op.payload = AutoSudoRequest::dump(request);
+    RuleEngineOperationResult result{};
+    if (!sendOperation(op, result)) {
+        report = "Evaluation requires access to the administrative control channel.";
+        return false;
+    }
+    report = result.message;
+    return result.success;
 }
 
 bool RuleClient::sendOperation(const RuleEngineOperationRequest& opreq, RuleEngineOperationResult& result) {

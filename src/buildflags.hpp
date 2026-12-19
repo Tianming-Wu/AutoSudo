@@ -3,8 +3,8 @@
 
     A debug build is the one a non-elevated GUI is pointed at while it is being written, so
     it relaxes the rule side: the control channel is created for everyone, a caller that is
-    not elevated is accepted, and the key of the rule database is left with the default
-    descriptor of the process rather than being locked to SYSTEM and Administrators. All
+    not elevated is accepted, and the debug database and its user-scoped key live in debug-data
+    beside the development executable. All
     three follow from the one constant below, and none of them holds in a release build.
 
     A debug service says so out loud when it starts. It is not meant to be installed.

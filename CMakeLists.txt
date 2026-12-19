@@ -30,8 +30,17 @@ get_filename_component(SharedCppLib2_PREFIX "${SharedCppLib2_DIR}/../../.." ABSO
 list(APPEND CMAKE_PREFIX_PATH "${SharedCppLib2_PREFIX}")
 find_package(SCF REQUIRED)
 
-add_library(authlib STATIC src/authlib.cpp)
-target_link_libraries(authlib wintrust SharedCppLib2::api)
+add_library(authlib STATIC src/authlib.cpp src/publisher.cpp)
+target_link_libraries(authlib PUBLIC SharedCppLib2::windigisign SharedCppLib2::platform advapi32 shell32 ole32)
+option(AUTOSUDO_VERIFY_COMPONENT_SIGNATURES "Require the configured publisher on installed components" ON)
+set(AUTOSUDO_PUBLISHER_SPKI_SHA256 "" CACHE STRING "SHA-256 of the signing key's DER SPKI (64 hex digits)")
+if(AUTOSUDO_VERIFY_COMPONENT_SIGNATURES)
+    string(LENGTH "${AUTOSUDO_PUBLISHER_SPKI_SHA256}" pin_length)
+    if(NOT pin_length EQUAL 64 OR NOT AUTOSUDO_PUBLISHER_SPKI_SHA256 MATCHES "^[0-9A-Fa-f]+$")
+        message(FATAL_ERROR "Set AUTOSUDO_PUBLISHER_SPKI_SHA256 or explicitly configure -DAUTOSUDO_VERIFY_COMPONENT_SIGNATURES=OFF for local builds. See BUILD.md.")
+    endif()
+    target_compile_definitions(authlib PRIVATE AUTOSUDO_PIN="${AUTOSUDO_PUBLISHER_SPKI_SHA256}")
+endif()
 # add_library(auth STATIC src/auth.cpp)
 # target_link_libraries(auth PRIVATE SharedCppLib2::basic SharedCppLib2::sha256 SharedCppLib2::platform SharedCppLib2::pipe)
 
@@ -44,12 +53,12 @@ target_link_libraries(AutoSudoSvc protocol authlib wtsapi32 userenv crypt32 bcry
 target_include_directories(AutoSudoSvc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # client command-line version
-add_executable(AutoSudo src/client_main.cpp src/installer.cpp src/rule_client.cpp)
-target_link_libraries(AutoSudo protocol wtsapi32 SharedCppLib2::basic SharedCppLib2::logt SharedCppLib2::platform SharedCppLib2::arguments SharedCppLib2::pipe)
+add_executable(AutoSudo src/client_main.cpp src/installer.cpp)
+target_link_libraries(AutoSudo protocol authlib wtsapi32 SharedCppLib2::basic SharedCppLib2::logt SharedCppLib2::platform SharedCppLib2::arguments SharedCppLib2::pipe SharedCppLib2::sha256)
 
 # client gui version
-add_executable(AutoSudoW src/client_main.cpp src/installer.cpp src/rule_client.cpp)
-target_link_libraries(AutoSudoW protocol comctl32 wtsapi32 SharedCppLib2::basic SharedCppLib2::logt SharedCppLib2::platform SharedCppLib2::arguments SharedCppLib2::pipe)
+add_executable(AutoSudoW src/client_main.cpp src/installer.cpp)
+target_link_libraries(AutoSudoW protocol authlib comctl32 wtsapi32 SharedCppLib2::basic SharedCppLib2::logt SharedCppLib2::platform SharedCppLib2::arguments SharedCppLib2::pipe SharedCppLib2::sha256)
 set_target_properties(AutoSudoW PROPERTIES WIN32_EXECUTABLE TRUE)
 target_compile_definitions(AutoSudoW PUBLIC AUTOSUDO_GUI)
 
@@ -74,33 +83,13 @@ target_link_libraries(AutoSudoBroker protocol wtsapi32 userenv SharedCppLib2::lo
 set_target_properties(AutoSudoBroker PROPERTIES WIN32_EXECUTABLE TRUE)
 target_link_options(AutoSudoBroker PRIVATE /ENTRY:mainCRTStartup)
 
-# A rules CLI, for debug runs only.
-# The GUI is how a rule set is meant to be handled, but a GUI is a poor place to test what is
-# underneath it. This drives the control channel from a shell, so a set can be listed, edited,
-# exported and imported without a window in the way.
-# EXCLUDE_FROM_ALL keeps a tool for working on the service out of every normal build, and the
-# define pins it to the debug channel whatever configuration it is built in - see defs.hpp. The
-# client side of the SDK is compiled here rather than linked from AutoSudoSdk because that define
-# has to reach the code that picks the pipe name.
-add_executable(AutoSudoRuleCli EXCLUDE_FROM_ALL
-    src/rules_cli.cpp
-    src/sdk.cpp
-    src/rules_io.cpp
-    src/rule_client.cpp
-    src/protocol.cpp
-)
-target_link_libraries(AutoSudoRuleCli SharedCppLib2::basic SharedCppLib2::logt SharedCppLib2::platform SharedCppLib2::pipe SharedCppLib2::json SharedCppLib2::base64)
-target_compile_definitions(AutoSudoRuleCli PRIVATE
-    SCL2_JSON_ENABLE_EXTENSIONS
-    AUTOSUDO_FORCE_DEBUG_CHANNEL
-)
-
-
+install(TARGETS AutoSudoSvc AutoSudo AutoSudoW AuthUI AutoSudoBroker
+    RUNTIME DESTINATION bin CONFIGURATIONS Release RelWithDebInfo MinSizeRel COMPONENT Runtime EXCLUDE_FROM_ALL)
 
 # sdk
 add_library(AutoSudoSdk STATIC src/protocol.cpp src/sdk.cpp src/rule_client.cpp src/rules_io.cpp)
 target_link_libraries(AutoSudoSdk PUBLIC SharedCppLib2::basic SharedCppLib2::pipe)
-target_link_libraries(AutoSudoSdk PRIVATE SharedCppLib2::json SharedCppLib2::base64)
+target_link_libraries(AutoSudoSdk PRIVATE SharedCppLib2::sha256 SharedCppLib2::json SharedCppLib2::base64)
 # A rule's payload is bytes, and the export format carries it as the json extension's
 # "base64:..." string, so the SDK is built with that extension on.
 target_compile_definitions(AutoSudoSdk PRIVATE SCL2_JSON_ENABLE_EXTENSIONS)
@@ -108,6 +97,12 @@ target_include_directories(AutoSudoSdk PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
     $<INSTALL_INTERFACE:include/AutoSudoSdk>
 )
+
+# Release exposes administrator previews only. Debug also supports the JSON editor.
+add_executable(AutoSudoRuleCli src/rules_cli.cpp)
+target_compile_definitions(AutoSudoRuleCli PRIVATE SCL2_JSON_ENABLE_EXTENSIONS)
+target_link_libraries(AutoSudoRuleCli PRIVATE AutoSudoSdk SharedCppLib2::logt SharedCppLib2::json SharedCppLib2::base64)
+install(TARGETS AutoSudoRuleCli RUNTIME DESTINATION bin CONFIGURATIONS Release RelWithDebInfo MinSizeRel COMPONENT Runtime EXCLUDE_FROM_ALL)
 
 install(TARGETS AutoSudoSdk
     EXPORT AutoSudoSdkTargets
@@ -132,7 +127,7 @@ configure_package_config_file(
 
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/AutoSudoSdkConfigVersion.cmake
-    VERSION 2.1.0
+    VERSION 3.0.0
     COMPATIBILITY SameMajorVersion
 )
 

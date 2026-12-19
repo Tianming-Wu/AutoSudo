@@ -18,8 +18,8 @@
 
     The layout, for anyone who has to look at one:
 
-      { "kind": "AutoSudo rules", "format": 1,
-        "rules": [ { "uid": 1, "order": 1, "type": 18, "etype": 0, "action": 1,
+      { "kind": "AutoSudo rules", "format": 3,
+        "rules": [ { "uid": 1, "order": 1, "type": 19, "etype": 0, "action": 1,
                      "allowUpTo": 1, "payload": "base64:..." }, ... ] }
 */
 
@@ -41,7 +41,7 @@ namespace AutoSudoSdk {
 namespace {
 
 constexpr const char* kRulesKind = "AutoSudo rules";
-constexpr int64_t kRulesFormat = 1;
+constexpr int64_t kRulesFormat = 3;
 
 std::string pathText(const fs::path& file)
 {
@@ -77,6 +77,9 @@ scl2::json rulesToDocument(const std::vector<RuleEntry>& rules)
         scl2::json_value entry;
         entry.clear_as_object();
 
+        entry["name"] = scl2::json_value(rule.name);
+        entry["parentUid"] = scl2::json_value(static_cast<int64_t>(rule.parentUid));
+        entry["flags"] = scl2::json_value(static_cast<int64_t>(rule.negate + 2 * rule.disabled));
         entry["uid"] = scl2::json_value(static_cast<int64_t>(rule.uid));
         entry["order"] = scl2::json_value(static_cast<int64_t>(rule.order));
         entry["type"] = scl2::json_value(static_cast<int64_t>(rule.type));
@@ -100,6 +103,7 @@ scl2::json rulesToDocument(const std::vector<RuleEntry>& rules)
 
 bool documentToRules(const scl2::json& document, std::vector<RuleEntry>& out, std::string& error)
 {
+    LOGT_LOCAL("documentToRules");
     if (!document.is_object() || !document.has_key("kind") || !document.has_key("rules")) {
         error = "The file is not a valid AutoSudo rules file.";
         return false;
@@ -110,8 +114,12 @@ bool documentToRules(const scl2::json& document, std::vector<RuleEntry>& out, st
         return false;
     }
 
-    const int64_t format = document.has_key("format") ? document.at("format").as_int() : 0;
-    if (format != kRulesFormat) {
+    if (!document.has_key("format") || !document.at("format").is_int()) {
+        error = "Missing rules file version.";
+        return false;
+    }
+    const int64_t format = document.at("format").as_int();
+    if (format != 1 && format != 2 && format != kRulesFormat) {
         error = "Unsupported rules file format version " + std::to_string(format)
               + ". Expected version " + std::to_string(kRulesFormat) + ".";
         return false;
@@ -130,13 +138,44 @@ bool documentToRules(const scl2::json& document, std::vector<RuleEntry>& out, st
         }
 
         RuleEntry rule;
-        rule.uid = static_cast<uint16_t>(entry.at("uid").as_int());
-        rule.order = static_cast<uint16_t>(entry.at("order").as_int());
-        rule.type = static_cast<uint16_t>(entry.at("type").as_int());
-        rule.etype = static_cast<uint8_t>(entry.at("etype").as_int());
-        rule.action = static_cast<uint32_t>(entry.at("action").as_int());
-        rule.allowUpTo = static_cast<PermissionLevel>(entry.at("allowUpTo").as_int());
-
+        auto field = [&](const char* key, int64_t maximum) {
+            if (!entry.at(key).is_int()) throw std::invalid_argument("Expected an integer rule field");
+            auto n = entry.at(key).as_int();
+            if (n < 0 || n > maximum) throw std::invalid_argument("Rule field out of range");
+            return static_cast<uint16_t>(n);
+        };
+        rule.uid = field("uid", 65535);
+        rule.order = field("order", 65535);
+        rule.type = field("type", 65535);
+        rule.etype = static_cast<uint8_t>(field("etype", 255));
+        rule.action = field("action", 6);
+        rule.allowUpTo = static_cast<PermissionLevel>(field("allowUpTo", 2));
+        if (format == 3) {
+            rule.name = entry.at("name").as_string();
+            rule.parentUid = field("parentUid", 65535);
+            auto flags = field("flags", 3);
+            rule.negate = flags & 1;
+            rule.disabled = flags & 2;
+        } else {
+            if (entry.has_key("parentUid") || entry.has_key("flags"))
+                throw std::invalid_argument("Tree fields in a legacy export");
+            if (rule.action == 3) {
+                rule.disabled = true;
+                rule.action = 6;
+            }
+            if (rule.etype <= 9 && rule.etype % 2) {
+                rule.negate = true;
+                --rule.etype;
+            }
+        }
+        if (format == 1 && rule.type == 18) {
+            logt.warn() << "Skipping legacy signature rule uid " << rule.uid;
+            continue;
+        }
+        if (format == 1 && rule.type == 19) {
+            error = "Publisher rules require format 2.";
+            return false;
+        }
         if (entry.has_key("payload")) {
             rule.payload = entry.at("payload").as_bytearray();
         }
@@ -190,9 +229,9 @@ bool ExportRules(const fs::path& file, std::string* error)
     return true;
 }
 
-bool ImportRules(const fs::path& file, std::string* error)
+bool ReadRules(const fs::path& file, std::vector<RuleEntry>& out, std::string* error)
 {
-    LOGT_LOCAL("AutoSudoSdk::ImportRules");
+    LOGT_LOCAL("AutoSudoSdk::ReadRules");
 
     const std::string path = pathText(file);
 
@@ -234,17 +273,14 @@ bool ImportRules(const fs::path& file, std::string* error)
         return false;
     }
 
-    // One request, so the service replaces the set in one go rather than rule by rule.
-    RuleClient client;
-    if (!client.importRules(rules)) {
-        if (error != nullptr) {
-            *error = describeFailure(client.failure());
-        }
-        return false;
-    }
-
-    logt.info() << "Imported " << rules.size() << " rule(s) from " << path;
+    out = std::move(rules);
     return true;
+}
+
+bool ImportRules(const fs::path& file, std::string* error)
+{
+    std::vector<RuleEntry> rules;
+    return ReadRules(file, rules, error) && RuleClient().importRules(rules, error);
 }
 
 } // namespace AutoSudoSdk

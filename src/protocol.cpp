@@ -16,6 +16,8 @@ bool isKnownRuleOperation(RuleEngineOperation op)
     case RuleEngineOperation::Delete:
     case RuleEngineOperation::Move:
     case RuleEngineOperation::List:
+    case RuleEngineOperation::Restore:
+    case RuleEngineOperation::Evaluate:
     case RuleEngineOperation::Import:
         return true;
     default:
@@ -135,6 +137,10 @@ scl2::bytearray RuleEngineOperationRequest::dump() const {
     data.append(ruleEType);
     data.append(ruleAction);
     data.append(ruleAllowUpTo);
+    if (op == RuleEngineOperation::Import) {
+        data.append<uint32_t>(static_cast<uint32_t>(expectedDigest.size()));
+        data.append(expectedDigest);
+    }
     data.append(static_cast<uint32_t>(payload.size()));
     data.append(payload);
     
@@ -160,9 +166,14 @@ RuleEngineOperationRequest RuleEngineOperationRequest::load(const scl2::bytearra
     op.ruleEType = data.read<uint8_t>();
     op.ruleAction = data.read<uint32_t>();
     op.ruleAllowUpTo = data.read<PermissionLevel>();
+    if (op.op == RuleEngineOperation::Import) {
+        auto length = data.read<uint32_t>();
+        if (length != 0 && length != 32) throw std::invalid_argument("Invalid snapshot digest");
+        op.expectedDigest = data.readBytes(length);
+    }
     
     const uint32_t payloadSize = data.read<uint32_t>();
-    if(payloadSize > limits::maxRulePayloadBytes)
+    if(payloadSize > limits::maxRequestBytes)
         throw std::runtime_error("RuleEngineOperationRequest::load: payload exceeds the limit");
     op.payload = data.readBytes(payloadSize);
     
@@ -177,6 +188,7 @@ RuleEngineOperationRequest RuleEngineOperationRequest::load(const scl2::bytearra
         op.moveToOrder = data.read<uint16_t>();
     }
     
+    if (data.remaining()) throw std::invalid_argument("Trailing operation data");
     return op;
 }
 
@@ -194,7 +206,7 @@ bool RuleEngineOperationRequest::validate(std::string &reason) const
 
     // An import carries a whole set of rules, so its payload is bounded by what one request
     // may carry rather than by what one rule may.
-    const uint32_t payloadLimit = (op == RuleEngineOperation::Import)
+    const uint32_t payloadLimit = (op == RuleEngineOperation::Import || op == RuleEngineOperation::Evaluate)
         ? limits::maxRequestBytes : limits::maxRulePayloadBytes;
 
     if(payload.size() > payloadLimit) {
@@ -242,6 +254,9 @@ scl2::bytearray RuleEntry::dump() const {
     scl2::bytearray data;
     data.append(uid);
     data.append(order);
+    data.append(parentUid);
+    data.append(name);
+    data.append<uint8_t>((negate ? 1 : 0) | (disabled ? 2 : 0));
     data.append(type);
     data.append(etype);
     data.append(action);
@@ -255,6 +270,12 @@ RuleEntry RuleEntry::load(const scl2::bytearray &data) {
     RuleEntry entry;
     entry.uid = data.read<uint16_t>();
     entry.order = data.read<uint16_t>();
+    entry.parentUid = data.read<uint16_t>();
+    entry.name = data.readString();
+    const auto flags = data.read<uint8_t>();
+    if (flags > 3) throw std::runtime_error("Unknown condition flags");
+    entry.negate = flags & 1;
+    entry.disabled = flags & 2;
     entry.type = data.read<uint16_t>();
     entry.etype = data.read<uint8_t>();
     entry.action = data.read<uint32_t>();
@@ -265,10 +286,28 @@ RuleEntry RuleEntry::load(const scl2::bytearray &data) {
         throw std::runtime_error("RuleEntry::load: payload exceeds the limit");
     entry.payload = data.readBytes(payloadSize);
     
+    if (data.remaining()) throw std::runtime_error("Trailing rule data");
     return entry;
 }
 
 scl2::bytearray RuleListResponse::dump() const {
+    scl2::bytearray data;
+    data.append<uint8_t>(partial ? 2 : recovery);
+    data.append(RuleSet::dump());
+    return data;
+}
+
+RuleListResponse RuleListResponse::load(const scl2::bytearray& data) {
+    RuleListResponse response;
+    const auto state = data.read<uint8_t>();
+    if (state > 2) throw std::runtime_error("Unknown recovery status");
+    response.recovery = state != 0;
+    response.partial = state == 2;
+    response.rules = RuleSet::load(data).rules;
+    return response;
+}
+
+scl2::bytearray RuleSet::dump() const {
     scl2::bytearray data;
     data.append(static_cast<uint32_t>(rules.size()));
     for (const auto& rule : rules) {
@@ -279,20 +318,21 @@ scl2::bytearray RuleListResponse::dump() const {
     return data;
 }
 
-RuleListResponse RuleListResponse::load(const scl2::bytearray &data) {
-    RuleListResponse response;
+RuleSet RuleSet::load(const scl2::bytearray &data) {
+    RuleSet response;
     const uint32_t ruleCount = data.read<uint32_t>();
     if (ruleCount > limits::maxRules)
-        throw std::runtime_error("RuleListResponse::load: more rules than the limit allows");
+        throw std::runtime_error("RuleSet::load: more rules than the limit allows");
 
     response.rules.reserve(ruleCount);
     for (uint32_t i = 0; i < ruleCount; ++i) {
         const uint32_t ruleSize = data.read<uint32_t>();
         if (ruleSize > limits::maxRuleBytes)
-            throw std::runtime_error("RuleListResponse::load: rule record exceeds the limit");
+            throw std::runtime_error("RuleSet::load: rule record exceeds the limit");
         response.rules.push_back(RuleEntry::load(data.readBytes(ruleSize)));
     }
     
+    if (data.remaining()) throw std::runtime_error("Trailing rule set data");
     return response;
 }
 

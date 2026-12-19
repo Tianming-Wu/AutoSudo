@@ -1,5 +1,6 @@
+#include <algorithm>
 /*
-    A rules CLI for debug runs.
+    Rule preview and debug-only editing.
 
     The GUI is how a rule set is meant to be handled, but a GUI is a poor place to test the
     machinery underneath it - every step costs a click and a window, and the interesting failures
@@ -22,7 +23,7 @@
 
     A rule looks like this:
 
-        { "uid": 1, "order": 1, "type": 18, "etype": 0, "action": 1, "allowUpTo": 1,
+        { "uid": 1, "order": 1, "type": 19, "etype": 0, "action": 1, "allowUpTo": 1,
           "payload": "base64:..." }
 
     `payload` is what the service stores, byte for byte. `payloadUtf8` is accepted in its place
@@ -37,12 +38,7 @@
     A file of "-" means standard input for input, standard output for output. Output to a file is
     the exact bytes (UTF-8); output to a console is at the mercy of its code page.
 
-    Debug runs only in the sense that it is not part of any normal build, and it reaches the debug
-    channel whatever configuration it was built in: the pipe names are pinned by a define this
-    target sets, and the client side of the SDK is compiled into it so that the define reaches the
-    code that picks the name. A tool that takes raw JSON should not be able to end up pointed at
-    the installed service, which runs as LocalSystem and holds a policy that matters. The check in
-    wmain is the same statement made at runtime, for the case of a build that lost the define.
+    Raw JSON editing is compiled only in Debug and is restricted to the debug pipe.
 */
 
 #include "sdk.hpp"
@@ -59,6 +55,7 @@
 #include <utility>
 #include <vector>
 
+#ifdef _DEBUG
 namespace {
 
 constexpr int kExitOk = 0;
@@ -86,6 +83,9 @@ scl2::json_value ruleToJson(const RuleEntry& rule)
     scl2::json_value entry;
     entry.clear_as_object();
 
+    entry["parentUid"] = scl2::json_value(static_cast<int64_t>(rule.parentUid));
+    entry["name"] = scl2::json_value(rule.name);
+    entry["flags"] = scl2::json_value(static_cast<int64_t>(rule.negate + 2 * rule.disabled));
     entry["uid"] = scl2::json_value(static_cast<int64_t>(rule.uid));
     entry["order"] = scl2::json_value(static_cast<int64_t>(rule.order));
     entry["type"] = scl2::json_value(static_cast<int64_t>(rule.type));
@@ -130,6 +130,16 @@ bool ruleFromJson(const scl2::json_value& node, RuleEntry& rule, std::string& er
 
     // allowUpTo defaults to Admin: a rule someone wrote by hand is more likely to be about an
     // application than about the whole machine.
+    auto parent = numberField(node, "parentUid", 0);
+    auto flags = numberField(node, "flags", 0);
+    if (parent < 0 || parent > 65535 || flags < 0 || flags > 3) {
+        error = "Invalid parent or flags";
+        return false;
+    }
+    rule.parentUid = static_cast<uint16_t>(parent);
+    rule.negate = flags & 1;
+    rule.disabled = flags & 2;
+    if (node.has_key("name")) rule.name = node.at("name").as_string();
     rule.uid = static_cast<uint16_t>(numberField(node, "uid", 0));
     rule.order = static_cast<uint16_t>(numberField(node, "order", 0));
     rule.type = static_cast<uint16_t>(numberField(node, "type", 0));
@@ -142,8 +152,7 @@ bool ruleFromJson(const scl2::json_value& node, RuleEntry& rule, std::string& er
     } else if (node.has_key("payloadUtf8")) {
         rule.payload = scl2::bytearray::fromStdString(node.at("payloadUtf8").as_string());
     }
-    // A rule can legitimately have no payload - DigitalSignatureRule is decided by the signature
-    // itself - so an absent payload is left empty rather than refused.
+    // Constant rules can have an empty payload. The service validates typed values.
 
     return true;
 }
@@ -310,16 +319,18 @@ int addRule(const std::wstring& source)
         return fail("add takes exactly one rule, this file holds " + std::to_string(rules.size()));
     }
 
-    const RuleEntry& rule = rules.front();
+    std::vector<RuleEntry> original;
     RuleClient client;
-    const uint16_t uid = client.createRule(static_cast<AutoSudoSdk::Rule::Type>(rule.type),
-                                           static_cast<AutoSudoSdk::Rule::EType>(rule.etype),
-                                           static_cast<AutoSudoSdk::Rule::Action>(rule.action),
-                                           rule.allowUpTo, rule.payload, rule.order);
-
-    if (uid == 0) {
-        return fail(AutoSudoSdk::describeFailure(client.failure()));
-    }
+    if (!client.listRules(original)) return fail(AutoSudoSdk::describeFailure(client.failure()));
+    auto next = original;
+    auto rule = rules.front();
+    uint16_t uid = 1;
+    while (std::ranges::find(next, uid, &RuleEntry::uid) != next.end()) ++uid;
+    rule.uid = uid;
+    auto pos = rule.order ? std::min<size_t>(rule.order - 1, next.size()) : next.size();
+    next.insert(next.begin() + pos, rule);
+    for (size_t i = 0; i < next.size(); ++i) next[i].order = uint16_t(i+1);
+    if (!client.importRules(next, &error, &original)) return fail(error);
 
     std::cout << "created uid " << uid << "\n";
     return kExitOk;
@@ -337,14 +348,19 @@ int setRule(uint16_t uid, const std::wstring& source)
         return fail("set takes exactly one rule, this file holds " + std::to_string(rules.size()));
     }
 
-    const RuleEntry& rule = rules.front();
     RuleClient client;
-    if (!client.modifyRule(uid, static_cast<AutoSudoSdk::Rule::Type>(rule.type),
-                           static_cast<AutoSudoSdk::Rule::EType>(rule.etype),
-                           static_cast<AutoSudoSdk::Rule::Action>(rule.action),
-                           rule.allowUpTo, rule.payload, rule.order)) {
-        return fail(AutoSudoSdk::describeFailure(client.failure()));
-    }
+    std::vector<RuleEntry> original;
+    if (!client.listRules(original)) return fail(AutoSudoSdk::describeFailure(client.failure()));
+    auto next = original;
+    auto found = std::ranges::find(next, uid, &RuleEntry::uid);
+    if (found == next.end()) return fail("Unknown rule uid");
+    auto rule = rules.front();
+    rule.uid = uid;
+    if (!rule.order) rule.order = found->order;
+    next.erase(found);
+    next.insert(next.begin() + std::min<size_t>(rule.order - 1, next.size()), rule);
+    for (size_t i = 0; i < next.size(); ++i) next[i].order = uint16_t(i+1);
+    if (!client.importRules(next, &error, &original)) return fail(error);
 
     std::cout << "uid " << uid << " updated\n";
     return kExitOk;
@@ -434,8 +450,36 @@ bool debugChannelOnly()
 
 } // namespace
 
+#endif
+
 int wmain(int argc, wchar_t** argv)
 {
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"--eval") {
+        AutoSudoRequest request{};
+        int pos = 2;
+        if (pos < argc) {
+            std::wstring_view flag(argv[pos]);
+            if (flag == L"--user") { request.requestedPermissionLevel = PermissionLevel::User; ++pos; }
+            else if (flag == L"--system") { request.requestedPermissionLevel = PermissionLevel::System; ++pos; }
+            else if (flag == L"--admin") ++pos;
+        }
+        std::error_code ec;
+        if (pos < argc) request.executableFullPath = std::filesystem::absolute(argv[pos++], ec).wstring();
+        if (ec || !std::filesystem::is_regular_file(request.executableFullPath, ec)) {
+            std::cerr << "Usage: AutoSudoRuleCli --eval [--user|--admin|--system] <executable> [args...]\n";
+            return 1;
+        }
+        for (; pos < argc; ++pos) request.arguments.push_back(argv[pos]);
+        request.workingDirectory = request.calledPath = fs::current_path().wstring();
+        std::string report;
+        bool ok = RuleClient().evaluate(request, report);
+        std::cout << report << std::endl;
+        return ok ? 0 : 1;
+    }
+#ifndef _DEBUG
+    std::cerr << "AutoSudoRuleCli --eval [--user|--admin|--system] <executable path> [args...]\n";
+    return 1;
+#else
     if (!debugChannelOnly()) {
         return fail("this tool only talks to the debug channel, and this build is pointed elsewhere");
     }
@@ -494,4 +538,5 @@ int wmain(int argc, wchar_t** argv)
 
     std::cout << kExitHelp;
     return kExitFailed;
+#endif
 }

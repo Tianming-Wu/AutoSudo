@@ -14,7 +14,9 @@
 //         request are explicit uint32_t (they used to follow the machine
 //         word, so a 32-bit client and a 64-bit service disagreed), rule
 //         operations moved to the control pipe, and rules.db grew a header.
-#define PROTOCOL_VERSION (4)
+// 5: publisher-bound signature rules require SDK 3.
+// 6: ordered condition trees and administrative previews.
+#define PROTOCOL_VERSION (6)
 
 enum class PermissionLevel : int {
     User = 0, Admin = 1, System = 2,
@@ -43,11 +45,7 @@ enum class ClientRequestType : uint8_t {
 // system handing each client to whichever it liked. Clients are built in the same
 // configuration, so both ends move together.
 //
-// AUTOSUDO_FORCE_DEBUG_CHANNEL pins the debug names from a build that is not a debug build. The
-// rules CLI sets it, and compiles the client side of the SDK itself so the define reaches the
-// code that picks the name: that tool edits raw rules, and a release build of it would otherwise
-// be pointed at the installed service, which runs as LocalSystem and whose policy matters.
-#if defined(_DEBUG) || defined(AUTOSUDO_FORCE_DEBUG_CHANNEL)
+#ifdef _DEBUG
 inline constexpr const char* execPipeName = R"(\\.\pipe\__dbg__AutoSudoPipe)";
 inline constexpr const char* controlPipeName = R"(\\.\pipe\__dbg__AutoSudoPipeCtl)";
 #else
@@ -85,6 +83,52 @@ enum class RuleEngineOperation : uint16_t {
     Modify = 5,
     Delete = 10,
     Move = 15,
+    Evaluate = 21,
+    Restore = 22,
     List = 20,
     Import = 25, // replace every rule with the ones the request carries, uids included
 };
+namespace AutoSudoSdk::Rule {
+enum class Type : uint16_t {
+    Constant = 1, // A constant rule that always returns the same result.
+    DirectoryRule = 2, // Decide based on the directory of the executable.
+    FullPathRule = 3, // Decide based on the full path of the executable.
+    ExecutableNameRule = 4, // Decide based on the file name of the executable.
+    StartupDirectoryRule = 5, // Decide based on the startup directory of the process.
+    SidRule = 6, // Decide based on the user SID.
+    SessionRule = 7, // Decide based on the session id.
+    ParameterRule = 8, // Decide based on the parameters of the process.
+    ParametersRule = 9, // Decide based on the parameters of the process.
+    DateRule = 12, // Decide based on the current date and time.
+    TimeRule = 13, // Decide based on the current time.
+    DateTimeRule = 14, // Decide based on the current date and time.
+    FileTimeRule = 15, // Decide based on the last modified time of the executable.
+    HashRule = 16, // Decide based on the hash of the executable.
+    CallerPathRule = 20,
+    CallerPublisherRule = 21,
+    PermissionRule = 22,
+    ArgumentCountRule = 23,
+    CompanionHashRule = 24, // 32 digest bytes followed by the absolute UTF-8 path.
+    DigitalSignatureRule = 19, // 18 retired. Payload is a verified publisher SPKI SHA-256.
+};
+
+enum class EType : uint8_t {
+    Equal = 0,
+    Contains = 2,
+    BeginWith = 4,
+    EndWith = 6,
+    RegexMatch = 8,
+
+    Greater = 10, GreaterEqual = 11, Less = 12, LessEqual = 13, // For numeric types only
+
+    NoneMatches = 20, AllMatches = 21, AnyMatches = 22,  // For multiple-keys rules only, which only accepts regex.
+};
+
+enum class Action : uint32_t {
+    Approve = 1,
+    Deny = 2,
+    RequestConfirmation = 6
+};
+
+
+}

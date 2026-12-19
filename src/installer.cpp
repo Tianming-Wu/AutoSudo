@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <iostream>
+#include "authlib.hpp"
 
 #include <SharedCppLib2/logt.hpp>
 #include <SharedCppLib2/platform.hpp>
@@ -12,33 +13,20 @@ namespace svc {
 bool InstallService()
 {
     LOGT_LOCAL("svc::InstallService");
+    std::wstring servicePath;
+    try {
+        authlib::checkInstallation(true);
+        servicePath = L"\"" + (authlib::installDirectory() / L"AutoSudoSvc.exe").wstring() + L"\"";
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << std::endl;
+#ifdef AUTOSUDO_GUI
+        MessageBoxA(nullptr, e.what(), "AutoSudo", MB_ICONERROR);
+#endif
+        return false;
+    }
     SC_HANDLE scm = OpenSCManager(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
     if (!scm) {
         logt.error() << "OpenSCManager failed: " << platform::windows::TranslateLastError();
-        return false;
-    }
-    
-    wchar_t modulePath[MAX_PATH];
-    GetModuleFileName(nullptr, modulePath, MAX_PATH);
-
-    std::wstring servicePath = modulePath;
-    size_t lastSlash = servicePath.find_last_of(L"\\/");
-    if (lastSlash != std::wstring::npos) {
-        // 获取当前目录，然后指向服务端程序
-        std::wstring currentDir = servicePath.substr(0, lastSlash + 1);
-        servicePath = currentDir + L"AutoSudoSvc.exe";
-        
-        logt.info() << "Installing service from: " << servicePath;
-    } else {
-        logt.error() << "Failed to extract directory from module path";
-        CloseServiceHandle(scm);
-        return false;
-    }
-
-    DWORD fileAttr = GetFileAttributes(servicePath.c_str());
-    if (fileAttr == INVALID_FILE_ATTRIBUTES) {
-        logt.error() << "Service executable not found: " << servicePath;
-        CloseServiceHandle(scm);
         return false;
     }
     
@@ -47,7 +35,7 @@ bool InstallService()
         L"AutoSudoService",
         L"Auto Sudo Service",
         SERVICE_ALL_ACCESS,
-        SERVICE_WIN32_OWN_PROCESS | SERVICE_INTERACTIVE_PROCESS,
+        SERVICE_WIN32_OWN_PROCESS,
         SERVICE_AUTO_START, // 自动启动
         SERVICE_ERROR_NORMAL,
         servicePath.c_str(),
@@ -71,7 +59,7 @@ bool InstallService()
         );
     } else {
         logt.error() << "CreateService failed: " << platform::windows::TranslateLastError();
-        CloseHandle(scm);
+        CloseServiceHandle(scm);
         return false;
     }
     

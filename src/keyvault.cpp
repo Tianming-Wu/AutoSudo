@@ -1,6 +1,10 @@
 #include "keyvault.hpp"
 
 #include "buildflags.hpp"
+#include "authlib.hpp"
+#include <memory>
+#include <windows.h>
+#include <aclapi.h>
 
 #include <SharedCppLib2/platform.hpp>
 #include <SharedCppLib2/platform_windows.hpp>
@@ -19,24 +23,14 @@
 // constructed before main adds the channels, which is how it loses them.
 
 namespace keyvault {
+namespace fs = std::filesystem;
 
 namespace {
 
 constexpr size_t kKeyBytes = 32;
 
-// Mixed into the DPAPI blob, so that a blob written by another application on this machine
-// cannot be dropped in as ours.
+// Application-specific DPAPI entropy. The security boundary is the account and ACL.
 constexpr char kEntropy[] = "AutoSudo/rules.db/v1";
-
-// SYSTEM and Administrators, nobody else. The key is what decides whether the database is
-// the one we wrote, so the file holding it is not for other users to read or copy.
-//
-// A debug build leaves the descriptor to the process instead (see buildflags.hpp): it runs
-// as an ordinary user, and a key that its own service cannot read would leave the rule
-// database unloadable, which is the opposite of helpful while the thing is being worked on.
-// The default descriptor of a user token names SYSTEM, Administrators and that user, so a
-// release service can still read a key a debug run created.
-constexpr const wchar_t* kKeyFileSddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)";
 
 inline std::string lastError()
 {
@@ -55,7 +49,7 @@ scl2::bytearray protect(const scl2::bytearray& key)
 
     DATA_BLOB output{};
     if (!CryptProtectData(&input, L"AutoSudo rule database key", &entropy, nullptr, nullptr,
-                          CRYPTPROTECT_LOCAL_MACHINE, &output)) {
+                          CRYPTPROTECT_UI_FORBIDDEN, &output)) {
         throw std::runtime_error("keyvault: CryptProtectData failed: " + lastError());
     }
 
@@ -76,7 +70,7 @@ scl2::secure_bytearray unprotect(const scl2::bytearray& blob)
 
     DATA_BLOB output{};
     if (!CryptUnprotectData(&input, nullptr, &entropy, nullptr, nullptr,
-                            CRYPTPROTECT_LOCAL_MACHINE, &output)) {
+                            CRYPTPROTECT_UI_FORBIDDEN, &output)) {
         throw std::runtime_error("keyvault: CryptUnprotectData failed: " + lastError());
     }
 
@@ -90,49 +84,6 @@ scl2::secure_bytearray unprotect(const scl2::bytearray& blob)
     }
 
     return key;
-}
-
-// Write the key file with the descriptor in place from the moment it exists: creating it
-// first and tightening it afterwards would leave it readable for that moment.
-void writeKeyFile(const std::filesystem::path& path, const scl2::bytearray& blob)
-{
-    SECURITY_ATTRIBUTES attributes{};
-    attributes.nLength = sizeof(attributes);
-    attributes.bInheritHandle = FALSE;
-    attributes.lpSecurityDescriptor = nullptr;   // the process default, in a debug build
-
-    PSECURITY_DESCRIPTOR descriptor = nullptr;
-
-    if (!allowUnelevatedRuleCallers) {
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(kKeyFileSddl, SDDL_REVISION_1,
-                                                                  &descriptor, nullptr)) {
-            throw std::runtime_error("keyvault: could not build the key file descriptor: " + lastError());
-        }
-        attributes.lpSecurityDescriptor = descriptor;
-    }
-
-    const std::wstring widePath = path.wstring();
-    HANDLE file = CreateFileW(widePath.c_str(), GENERIC_WRITE, 0, &attributes, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-
-    if (descriptor != nullptr) {
-        LocalFree(descriptor);
-    }
-
-    if (file == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error("keyvault: could not create " + scl2::wstr_to_str(widePath)
-                                 + ": " + lastError());
-    }
-
-    DWORD written = 0;
-    const BOOL wrote = WriteFile(file, blob.data(), static_cast<DWORD>(blob.size()), &written, nullptr);
-    const BOOL flushed = FlushFileBuffers(file);
-    CloseHandle(file);
-
-    if (!wrote || written != blob.size() || !flushed) {
-        throw std::runtime_error("keyvault: could not write " + scl2::wstr_to_str(widePath)
-                                 + ": " + lastError());
-    }
 }
 
 scl2::bytearray readKeyFile(const std::filesystem::path& path)
@@ -181,19 +132,74 @@ scl2::secure_bytearray generateKey()
 
 } // namespace
 
-scl2::secure_bytearray acquire(const std::filesystem::path& keyPath)
+scl2::secure_bytearray acquire(bool initialize)
 {
-    LOGT_LOCAL("keyvault::acquire");
-    if (fs::exists(keyPath)) {
-        scl2::secure_bytearray key = unprotect(readKeyFile(keyPath));
-        logt.debug() << "Using the rule database key from " << keyPath;
+    if constexpr (allowUnelevatedRuleCallers) {
+        const auto path = authlib::dataDirectory() / "rules.key";
+        if (fs::exists(path)) return unprotect(readKeyFile(path));
+        if (!initialize) throw std::runtime_error("Missing debug database key");
+        auto key = generateKey();
+        auto blob = protect(key);
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot create debug key");
+        DWORD written = 0;
+        bool ok = WriteFile(file, blob.data(), static_cast<DWORD>(blob.size()), &written, nullptr);
+        CloseHandle(file);
+        if (!ok || written != blob.size()) throw std::runtime_error("Cannot save debug key");
         return key;
     }
 
-    scl2::secure_bytearray key = generateKey();
-    writeKeyFile(keyPath, protect(key));
-    logt.info() << "Created a rule database key at " << keyPath;
-    return key;
+    authlib::requireSystem();
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"O:SYD:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr))
+        throw std::runtime_error("Cannot create registry permissions");
+    std::unique_ptr<void, decltype(&LocalFree)> sd(descriptor, LocalFree);
+    SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
+    constexpr auto path = L"SOFTWARE\\AutoSudo";
+    constexpr auto access = KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY;
+    HKEY h = nullptr;
+    DWORD disposition = 0;
+    auto status = initialize
+        ? RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, nullptr, 0, access, &attributes, &h, &disposition)
+        : RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, access, &h);
+    if (status != ERROR_SUCCESS) throw std::runtime_error("Cannot open AutoSudo registry key");
+    std::unique_ptr<HKEY__, decltype(&RegCloseKey)> handle(h, RegCloseKey);
+
+    PSECURITY_DESCRIPTOR actual = nullptr;
+    PSID owner = nullptr;
+    PACL acl = nullptr;
+    if (GetSecurityInfo(h, SE_REGISTRY_KEY, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                        &owner, nullptr, &acl, nullptr, &actual) != ERROR_SUCCESS)
+        throw std::runtime_error("Cannot verify key permissions");
+    std::unique_ptr<void, decltype(&LocalFree)> held(actual, LocalFree);
+    if (!owner || !IsWellKnownSid(owner, WinLocalSystemSid) || !acl)
+        throw std::runtime_error("Untrusted registry key");
+    for (DWORD i = 0; i < acl->AceCount; ++i) {
+        void* raw = nullptr;
+        if (!GetAce(acl, i, &raw)) throw std::runtime_error("Cannot read key ACL");
+        auto ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE ||
+            !(IsWellKnownSid(&ace->SidStart, WinLocalSystemSid) ||
+              IsWellKnownSid(&ace->SidStart, WinBuiltinAdministratorsSid)))
+            throw std::runtime_error("Untrusted registry ACL");
+    }
+
+    constexpr auto name = L"DatabaseKey";
+    if (disposition == REG_CREATED_NEW_KEY) {
+        auto key = generateKey();
+        auto blob = protect(key);
+        if (RegSetValueExW(h, name, 0, REG_BINARY, reinterpret_cast<const BYTE*>(blob.data()),
+                           static_cast<DWORD>(blob.size())) != ERROR_SUCCESS)
+            throw std::runtime_error("Cannot persist database key");
+        return key;
+    }
+    DWORD size = 4096;
+    scl2::bytearray blob(static_cast<size_t>(size));
+    if (RegGetValueW(h, nullptr, name, RRF_RT_REG_BINARY, nullptr, blob.data(), &size) != ERROR_SUCCESS || !size)
+        throw std::runtime_error("Missing or invalid database key");
+    return unprotect(blob.subarr(0, size));
 }
 
 } // namespace keyvault
