@@ -39,6 +39,7 @@ const wchar_t* levelName(PermissionLevel level)
 const wchar_t* authUITypeName(AuthUIType type)
 {
     switch(type) {
+    case AuthUIType::HashMismatch:      return L"HASHMISMATCH";
     case AuthUIType::NoRuleMatched:     return L"NORULEMATCHED";
     case AuthUIType::InsufficientLevel: return L"INSUFFICIENTLEVEL";
     default:                            return L"NORULEMATCHED";
@@ -100,11 +101,13 @@ HANDLE adminTokenForSession(DWORD sessionId)
 //
 // waitForExit turns it into a question: the exit code is what AuthUI answered with, and a
 // dialog that never answers is ended and counted as a refusal.
-bool launchInSession(DWORD sessionId, const std::wstring& commandLine,
+bool launchInSession(DWORD sessionId, std::wstring commandLine,
                      bool waitForExit, DWORD* exitCode)
 {
     LOGT_LOCAL("authui::launchInSession");
 
+    if (commandLine.size() >= 32767 || commandLine.find(L'\0') != std::wstring::npos)
+        return false;
     STARTUPINFO startup = {0};
     startup.cb = sizeof(STARTUPINFO);
 
@@ -121,7 +124,7 @@ bool launchInSession(DWORD sessionId, const std::wstring& commandLine,
         logt.warn() << "Starting AuthUI without a token: this is a debug run, so the UI "
                        "isolation a service gets is not in place.";
 
-        started = CreateProcessW(nullptr, const_cast<LPWSTR>(commandLine.c_str()),
+        started = CreateProcessW(nullptr, commandLine.data(),
                                  nullptr, nullptr, FALSE, 0, nullptr, nullptr,
                                  &startup, &process);
         if (!started) {
@@ -147,7 +150,7 @@ bool launchInSession(DWORD sessionId, const std::wstring& commandLine,
                         << ": " << platform::windows::TranslateLastError();
         }
 
-        started = CreateProcessAsUser(token, nullptr, const_cast<LPWSTR>(commandLine.c_str()),
+        started = CreateProcessAsUser(token, nullptr, commandLine.data(),
                                       nullptr, nullptr, FALSE,
                                       environment ? CREATE_UNICODE_ENVIRONMENT : 0, environment, nullptr,
                                       &startup, &process);
@@ -166,18 +169,16 @@ bool launchInSession(DWORD sessionId, const std::wstring& commandLine,
     }
 
     if (waitForExit) {
-        if (WaitForSingleObject(process.hProcess, confirmationTimeoutMs) == WAIT_TIMEOUT) {
-            // A dialog nobody answers is not a yes.
-            logt.warn() << "The confirmation UI did not answer in time, ending it.";
-            TerminateProcess(process.hProcess, 1);
+        const DWORD wait = WaitForSingleObject(process.hProcess, confirmationTimeoutMs);
+        DWORD code = static_cast<DWORD>(AuthUIResult::Deny);
+        const bool completed = wait == WAIT_OBJECT_0 && GetExitCodeProcess(process.hProcess, &code);
+        if (wait != WAIT_OBJECT_0) {
+            logt.warn() << "Confirmation timed out or wait failed, denying request.";
+            TerminateProcess(process.hProcess, static_cast<UINT>(AuthUIResult::Deny));
             WaitForSingleObject(process.hProcess, 1000);
         }
-
-        DWORD code = static_cast<DWORD>(AuthUIResult::Deny);
-        GetExitCodeProcess(process.hProcess, &code);
-        if (exitCode != nullptr) {
-            *exitCode = code;
-        }
+        if (exitCode) *exitCode = static_cast<DWORD>(explicitApproval(completed, code)
+            ? AuthUIResult::Allow : AuthUIResult::Deny);
     }
 
     CloseHandle(process.hProcess);
@@ -191,16 +192,15 @@ int confirm(const AutoSudoRequest& context, AuthUIType type, const callerid::Cal
 {
     LOGT_LOCAL("authui::confirm");
 
-    std::wstring commandLine = (platform::executable_dir() / L"AuthUI.exe").wstring()
-        + L" " + authUITypeName(type)
+    std::wstring commandLine = quoteArgument((platform::executable_dir() / L"AuthUI.exe").wstring())
+        + L" --confirm-v2 " + authUITypeName(type)
         + L" " + levelName(context.requestedPermissionLevel)
-        + L" " + quoteArgument(context.executableFullPath);
-
-    if (caller != nullptr) {
-        commandLine += L" " + quoteArgument(describeCaller(*caller));
-    }
-
-    logt.debug() << "Auth UI command: " << commandLine;
+        + L" " + quoteArgument(context.executableFullPath)
+        + L" " + quoteArgument(caller ? describeCaller(*caller) : L"未知")
+        + L" " + quoteArgument(context.workingDirectory);
+    // Arguments may contain secrets. Never log the confirmation command line.
+    for (const auto& argument : context.arguments)
+        commandLine += L" " + quoteArgument(argument);
 
     DWORD exitCode = static_cast<DWORD>(AuthUIResult::Deny);
     if (!launchInSession(context.targetSessionId, commandLine, true, &exitCode)) {
@@ -230,7 +230,7 @@ bool notify(DWORD sessionId, const std::wstring& title, const std::wstring& body
     // Notifications belong to a session, and the service runs in session 0, which has none -
     // so AuthUI shows it where the user is. Nothing waits: the notification outlives both
     // processes.
-    const std::wstring commandLine = (platform::executable_dir() / L"AuthUI.exe").wstring()
+    const std::wstring commandLine = quoteArgument((platform::executable_dir() / L"AuthUI.exe").wstring())
         + L" --toast " + quoteArgument(title) + L" " + quoteArgument(body);
 
     logt.debug() << "Notification command: " << commandLine;

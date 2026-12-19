@@ -1,12 +1,8 @@
-/*
-    This is the definition of Authentication UI related logic.
-
-    The behavior is controlled by two separate policies in the rule
-    engine. It is possible that the Auth UI won't show up at all.
-*/
 #pragma once
 
 #include <string_view>
+#include <string>
+#include <vector>
 
 // The identity a notification is shown under, and the Start menu shortcut that carries it.
 //
@@ -17,11 +13,11 @@ constexpr const wchar_t* notificationDisplayName = L"AutoSudo";
 constexpr const wchar_t* notificationShortcutName = L"AutoSudo.lnk";
 
 enum AuthUIType : int {
-    NoRuleMatched = 0, InsufficientLevel = 1,
+    NoRuleMatched = 0, InsufficientLevel = 1, HashMismatch = 2, InvalidRequest,
 };
 
 constexpr const wchar_t* AuthUITypeStr[] = {
-    L"NORULEMATCHED", L"INSUFFICIENTLEVEL"
+    L"NORULEMATCHED", L"INSUFFICIENTLEVEL", L"HASHMISMATCH"
 };
 
 inline const wchar_t* permissionLabel(std::wstring_view level)
@@ -32,13 +28,17 @@ inline const wchar_t* permissionLabel(std::wstring_view level)
     return L"未知权限";
 }
 
-// 删除相关的逻辑已经移除，它们不会在 AuthUI 中处理。
-// 这部分由 RuleEngine API 管理。
+// Neither an ordinary successful exit nor a legacy response grants approval.
+enum class AuthUIResult : int { Deny = 1, Allow = 0x4153 };
 
-enum class AuthUIResult : int {
-    Allow = 0,      // 允许/确认
-    Deny = 1,       // 拒绝/取消
-
-    Always = 11,    // 总是通过（后续会让这个返回自动添加一条规则）
-    Never = 12,     // 永不通过（后续会让这个返回自动添加一条规则）
+struct ApprovalPrompt {
+    AuthUIType reason;
+    std::wstring level, target, caller, directory;
+    std::vector<std::wstring> arguments;
 };
+
+constexpr bool explicitApproval(bool completed, unsigned long code) {
+    return completed && code == static_cast<unsigned long>(AuthUIResult::Allow);
+}
+
+AuthUIResult showApproval(const ApprovalPrompt& prompt, bool preview = false);

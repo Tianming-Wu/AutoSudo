@@ -56,8 +56,16 @@ target_compile_definitions(AutoSudoW PUBLIC AUTOSUDO_GUI)
 # auth ui
 # scf_static rather than scf: one less DLL to deploy beside AuthUI, and the notification
 # code is a small part of what it links.
-add_executable(AuthUI src/auth_ui.cpp)
-target_link_libraries(AuthUI scf_static)
+set(MICULA_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../micula" CACHE PATH "Micula checkout")
+if(NOT TARGET micula::micula)
+    if(EXISTS "${MICULA_SOURCE_DIR}/CMakeLists.txt")
+        add_subdirectory("${MICULA_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/micula" EXCLUDE_FROM_ALL)
+    else()
+        find_package(micula CONFIG REQUIRED)
+    endif()
+endif()
+add_executable(AuthUI src/auth_ui.cpp src/auth_window.cpp "$<$<CONFIG:Debug>:src/auth_preview.cpp>")
+target_link_libraries(AuthUI scf_static micula::micula)
 set_target_properties(AuthUI PROPERTIES WIN32_EXECUTABLE TRUE)
 
 # broker
