@@ -142,3 +142,18 @@ install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/AutoSudoSdkConfigVersion.cmake
     DESTINATION lib/cmake/AutoSudoSdk
 )
+option(AUTOSUDO_BUILD_TESTS "Build isolated security regression tests" OFF)
+if(AUTOSUDO_BUILD_TESTS)
+    enable_testing()
+    add_executable(AutoSudoSecurityTests tests/security.cpp src/approval.cpp src/publisher.cpp)
+    target_include_directories(AutoSudoSecurityTests PRIVATE src)
+    target_link_libraries(AutoSudoSecurityTests PRIVATE AutoSudoSdk SharedCppLib2::windigisign
+        SharedCppLib2::logt SharedCppLib2::platform SharedCppLib2::sha256
+        SharedCppLib2::xkeydb SharedCppLib2::singleinst)
+    add_test(NAME rules_security COMMAND AutoSudoSecurityTests)
+    add_executable(AutoSudoVaultTests tests/vault.cpp src/keyvault.cpp)
+    set_target_properties(AutoSudoVaultTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vault-tests")
+    target_include_directories(AutoSudoVaultTests PRIVATE src)
+    target_link_libraries(AutoSudoVaultTests PRIVATE authlib bcrypt crypt32 SharedCppLib2::logt)
+    add_test(NAME vault_boundary COMMAND AutoSudoVaultTests)
+endif()
