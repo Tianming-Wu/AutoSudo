@@ -31,8 +31,8 @@ AutoSudo 2.0 (Gen 4) 使用强大的规则引擎替代了旧的允许列表机�
 - **文件验证**：SHA256 哈希、数字签名、文件修改时间
 - **用户验证**：会话 ID、用户 SID
 - **时间控制**：按日期、时间、日期时间限制
-- **高级匹配**：自定义脚本、正则表达式
-- **投票规则**：通过多规则组合的复杂决策逻辑
+- **请求上下文**：调用程序路径及发布者、请求权限、参数内容与数量
+- **组合条件**：父子条件同时成立，兄弟条件任选其一，可单独对节点取反
 
 ### 评估类型
 
@@ -47,8 +47,6 @@ AutoSudo 2.0 (Gen 4) 使用强大的规则引擎替代了旧的允许列表机�
 - **Approve**：直接批准请求
 - **Deny**：拒绝请求
 - **RequestConfirmation**：请求用户确认
-- **VoteUp/VoteDown**：为投票规则加分或减分
-- **Bypass**：忽略规则
 
 ### GUI 管理工具
 
@@ -61,10 +59,7 @@ https://github.com/Tianming-Wu/AutoSudoGUI
 ## 安装和使用
 
 ### 安装服务
-需以管理员权限执行：
-```bash
-AutoSudo --install
-```
+先阅读[构建、签名与升级指南](BUILD.md)。正式版固定安装在 Windows 的 Program Files 下。升级旧版前请用旧版 GUI 导出规则。个人构建需要设置发布者公钥摘要或明确关闭组件验签。
 
 ### 执行命令
 ```bash
@@ -98,7 +93,7 @@ AutoSudoGUI.exe
 AutoSudo --start      # 启动服务
 AutoSudo --stop       # 停止服务  
 AutoSudo --status     # 检查状态（暂未支持）
-AutoSudo --install    # 安装服务
+AutoSudo --install    # 只在受保护的正式安装目录注册服务
 AutoSudo --uninstall  # 卸载服务
 ```
 
@@ -117,19 +112,46 @@ AutoSudo --uninstall  # 卸载服务
 
 ### 规则评估流程
 
-1. 规则引擎依次评估规则（按配置的优先级）
-2. 根据规则的 EType 进行匹配（字符串对比、正则表达式等）
-3. 若匹配，执行规则的 Action（批准、拒绝、投票等）
-4. 累积投票结果，最终决策：
-   - **投票分数 > 0**：批准请求
-   - **投票分数 < 0**：拒绝请求
-   - **分数 = 0**：请求用户确认
+服务按顺序检查顶层规则，第一条匹配的规则决定结果。只有顶层条目的操作和权限上限生效。批准规则的权限上限不足时转为手动确认，不再尝试后续规则。空规则集或无匹配时也要手动确认。
+
+例如，仅允许指定路径的程序在签名可信且不带参数时自动获得管理员权限，可以建立以下规则树。
+
+~~~
+完整路径等于 C:\Program Files\Example\Tool.exe  → 批准，最高管理员
+└─ 目标发布者公钥等于指定的 SPKI SHA-256
+   └─ 参数数量等于 0
+~~~
+
+若允许两把签名公钥，可把参数数量放在路径下，再将两个发布者条件并列放在参数数量下。同一个父节点下的条件只需满足一支。取反只作用于当前节点的判断。停用节点会跳过整个分支，子节点全部停用时父节点不匹配。删除最后一个子条件会解除这层限制。链深最多 32 层。
+
+无法读取文件、无法确认签名可信等求值错误会终止判断并拒绝请求。取反不会把错误变为通过。参数匹配逐项进行，不能限定参数的位置。全部匹配要求至少有一个参数。
+
+管理员可以用 `AutoSudoRuleCli --eval --admin "C:\Program Files\Example\Tool.exe"` 预览判断过程。`--eval` 必须放在首位。请指定可执行文件路径。正式版 RuleCli 仅提供预览，JSON 编辑命令只在 Debug 构建中连接调试服务。预览使用实际连接的调用者身份，不启动程序，也不模拟其他用户。
+
+规则库异常时，服务优先读取加密恢复副本。恢复模式下所有请求均需手动确认。管理员可在 GUI 中查看、导出和恢复规则。详见[恢复说明](BUILD.md#规则库恢复)。
+
+### 校验关联文件
+
+在 GUI 中选择“文件哈希”或“关联文件 SHA-256”，点击“打开…”即可从文件计算摘要。选择关联文件时还会填入完整路径，保存前请先核实文件来源。计算新值不会自动修改已保存的规则。
+
+关联文件条件必须位于未取反的完整路径等值条件下。若目标程序和两个关联文件都要校验，按以下方式逐层添加。
+
+~~~
+目标完整路径等于 C:\Program Files\Example\Tool.exe
+└─ 目标程序 SHA-256
+   └─ 关联文件 SHA-256（配置文件）
+      └─ 关联文件 SHA-256（脚本）
+~~~
+
+同级条件表示任选其一。关联文件使用固定的本地绝对路径，不展开环境变量、PowerShell 变量或命令行参数。文件缺失、读取失败或检测到重解析点时拒绝此次请求。已匹配路径或文件名的批准分支遇到摘要不一致时，若最终需要人工确认，AuthUI 会显示警告并默认选择“否”。此提示不会修改规则或强制覆盖其他规则的决定。
+
+校验仅反映读取时的文件内容。程序启动后仍可能读取其他配置、模块或脚本，用户可写文件也可能在校验后被替换。PowerShell 的 `$PROFILE` 仅代表当前用户和当前宿主的配置文件。即使该文件符合预期，也不应自动批准可执行任意命令的解释器。参阅 [PowerShell 配置文件](https://learn.microsoft.com/zh-cn/powershell/module/microsoft.powershell.core/about/about_profiles)。
 
 ### 通信方式
 
 通过命名管道实现本地进程通信：
 
-- **管道名称**：`\\.\pipe\AutoSudoPipe`
+- 执行请求使用 `\\.\pipe\AutoSudoPipe`，规则管理使用 `\\.\pipe\AutoSudoPipeCtl`。正式版仅允许管理员和 SYSTEM 管理规则。
 - **协议**：二进制 bytearray 格式（支持规则管理、进程执行等）
 - **ConPTY 支持**：通过 Broker 进程转发标准输入/输出
 
@@ -146,7 +168,9 @@ AutoSudo --uninstall  # 卸载服务
 - CMake 3.10+ （推荐 3.18+）
 - C++23 兼容编译器（推荐使用 MSVC 2022 版本，因为这个项目是在这个版本上开发的）
 - Windows SDK （10.0.19041.0 或更高版本）
-- [SharedCppLib2 库](https://github.com/Tianming-Wu/SharedCppLib2) 兼容版本（一般保持最新即可，会同步更新）
+- [SharedCppLib2 库](https://github.com/Tianming-Wu/SharedCppLib2) （需包含 windigisign 和 XKeyDB）
+- SCF（含 Windows 通知支持）
+- Micula（授权窗口，支持 OnRenderFailure，默认使用同级 micula 源码目录）
 
 ## 项目结构
 
@@ -179,7 +203,8 @@ cmake --build . --config Release
 ## 安全机制
 
 - SHA256 文件完整性验证
-- 命名管道通信（无法从外部直接访问）
+- 正式规则库使用 AES-256-CBC 和 HMAC-SHA256，密钥由 LocalSystem 的 DPAPI 保护。
+- 数字签名规则匹配可信签名者的 SPKI SHA-256。此规则对同一密钥签署的多个程序生效。
 - 基于令牌的权限控制
 - 用户交互确认
 
@@ -190,9 +215,9 @@ cmake --build . --config Release
 > 
 > **已知安全问题**：
 > - 管道通信缺乏加密
-> - 规则数据库文件未加密存储 (rules.db)
+> - 导出的 .asrules 文件未加密，旧版规则库和备份也可能含明文路径。
 > - 没有防止重放攻击的机制
-> - 没有对可执行文件的参数校验规则
+> - 仅匹配路径或哈希时，命令行参数不受限制。
 > - 用户确认对话框可能被钓鱼利用
 > 
 > **安全最佳实践**：
@@ -233,13 +258,13 @@ cmake --build . --config Release
 ### 进行中
 
 - [ ] GUI 管理工具（[AutoSudoGUI](https://github.com/Tianming-Wu/AutoSudoGUI) 项目）
-- [ ] 投票规则的完整实现
+- [x] 条件树与规则预览
 
 ### 计划中
 
 - [ ] 加密管道通信（等待上游 SharedCppLib2 完成加密接口）
-- [ ] 添加参数安全控制规则
-- [ ] 加密配置文件（等待上游接口）
+- [x] 参数内容和数量匹配
+- [x] 加密规则库并校验完整性
 - [ ] 加密凭据使用系统密钥存储（注：最严重的后果只是丢失允许列表）
 - [ ] 完善日志和审计功能（这估计永远不可能完全做完，总是有新东西要改）
 - [ ] 允许自定义 session ID（支持在其他激活用户会话中运行）
@@ -251,6 +276,14 @@ cmake --build . --config Release
 
 - **[AutoSudoGUI](https://github.com/Tianming-Wu/AutoSudoGUI)** - AutoSudo 的 GUI 管理工具，用于创建和编辑规则
 - **[SharedCppLib2](https://github.com/Tianming-Wu/SharedCppLib2)** - 项目依赖的 C++ 跨平台工具库，包含各种强大的实用功能，是个人开发投入精力最多的主力库。
+
+## 发行标识
+
+官方项目地址为 [Tianming-Wu/AutoSudo](https://github.com/Tianming-Wu/AutoSudo)。请从独立可信渠道核对发布者公钥。自签名仅能标识对应密钥的持有人。
+
+第三方分发修改版、自行编译或重新签名的版本时，须在下载页和软件说明中显著标注“非官方版本”、实际发布者和原项目链接。修改版须使用可区分的名称或版本标识。不得通过网站、图标、名称、证书显示名或搜索结果描述冒充原作者或暗示官方认可。仅供个人使用且未分发的构建无需更名。原许可证中的署名、源码和分发要求仍然适用。
+
+Third-party distributors of modified, independently built or re-signed releases must clearly identify them as unofficial, name the distributor and link to the original project on the download page and in the documentation. Modified releases must use a distinct name or version identifier. Do not impersonate the project or imply official endorsement through websites, icons, names, certificate labels or search listings. Private builds that are never distributed need no rebranding. The attribution, source and distribution requirements below continue to apply.
 
 ## 许可证
 

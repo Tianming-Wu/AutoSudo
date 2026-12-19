@@ -36,7 +36,7 @@ An exception is when the program is passed in by full path with quotes. In this 
 
 The process is then started within the **same** context as the scope AutoSudo is ran with. The "context" includes the running path, and the environment variables.
 
-The service evaluates each request against the rules in `rules.db`. If a request needs confirmation, your decision applies only to that request. Use AutoSudoGUI to manage persistent rules.
+The service evaluates each request against the rules in `rules.db`. If a request needs confirmation, your decision applies only to that request. Use AutoSudoGUI to manage persistent rules. Only the first matching root decides the outcome. A node with children requires its own condition and at least one matching child branch. In recovery mode the service requests confirmation until an administrator reviews and restores the policy.
 
 A full-path rule matches the path even if the file changes. A SHA-256 rule checks file contents. After an update, the new executable may no longer match that rule.
 
@@ -49,13 +49,7 @@ In current version of AutoSudo (Command Line Version), the started process is au
 
 ### Install
 
-You should put all the executables contained in this project in the same directory. Something like `C:\Program Files\AutoSudo\bin` is recommended. You should then add this directory to PATH.
-
-To install the service, run the following command in an elevated command prompt (Run as administrator):
-
-```bash
-AutoSudo --install
-```
+Follow [BUILD.md](BUILD.md) to select a publisher, stage the five executables in the protected AutoSudo directory under Program Files and register the service. An existing service must be stopped and unregistered before replacement. Uninstalling preserves the encrypted policy and the machine-local key.
 
 ### Uninstall
 
