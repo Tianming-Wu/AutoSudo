@@ -39,7 +39,7 @@ cmake --build build/signed --config Release
 
 ## 授权窗口与预览
 
-AuthUI 使用 Micula 绘制确认窗口，SCF 负责系统通知。默认使用同级目录 ../micula，也可通过 -DMICULA_SOURCE_DIR 指向本地源码或使用已安装的 micula CMake 包。需要支持 Window::OnRenderFailure 的版本。
+AuthUI 使用 Micula 绘制确认窗口，SCF 负责系统通知。默认使用同级目录 ../micula，也可通过 -DMICULA_SOURCE_DIR 指向本地源码或使用已安装的 micula CMake 包。需要支持 Window::SetCaptionButtons 和 Window::OnRenderFailure 的版本。
 
 以下命令只打开 Debug 的模拟窗口，使用固定样例，不连接服务。即使选择允许，预览进程也返回拒绝码 1。Release 不包含模拟入口。
 
@@ -55,7 +55,7 @@ AuthUI 使用 Micula 绘制确认窗口，SCF 负责系统通知。默认使用�
 
 在交互桌面构建两个配置后，可以通过 Windows PowerShell 运行 `powershell.exe -NoProfile -File tests/auth_preview.ps1 -BuildDirectory build/local` 检查预览、默认焦点、详情展开和退出结果。测试期间请勿切换焦点。
 
-审批必须由服务在目标会话中启动，AuthUI 会验证管理员令牌。服务只接受明确的批准结果。关闭、取消、超时、渲染失败和普通的零退出码都不会授权。更新时须同时替换 AutoSudoSvc.exe 和 AuthUI.exe，不要混用不同版本。为展示启动详情，工作目录和参数会传给 AuthUI。不要把密码或令牌放在命令行中。
+审批必须由服务在目标会话中启动，AuthUI 会验证管理员令牌。服务从发起审批时开始计时，10 秒内未收到明确批准即拒绝。窗口按同一截止时间显示剩余秒数，启动耗时计入期限。关闭、取消、超时、渲染失败和普通的零退出码都不会授权。更新时须同时替换 AutoSudoSvc.exe 和 AuthUI.exe，不要混用不同版本。为展示启动详情，工作目录和参数会传给 AuthUI。不要把密码或令牌放在命令行中。
 
 ## 管理员安装
 

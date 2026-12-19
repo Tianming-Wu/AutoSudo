@@ -99,10 +99,10 @@ HANDLE adminTokenForSession(DWORD sessionId)
 
 // Start AuthUI with that command line, in that session.
 //
-// waitForExit turns it into a question: the exit code is what AuthUI answered with, and a
+// A nonzero deadline turns it into a question: the exit code is what AuthUI answered with, and a
 // dialog that never answers is ended and counted as a refusal.
 bool launchInSession(DWORD sessionId, std::wstring commandLine,
-                     bool waitForExit, DWORD* exitCode)
+                     ULONGLONG deadline, DWORD* exitCode)
 {
     LOGT_LOCAL("authui::launchInSession");
 
@@ -168,8 +168,8 @@ bool launchInSession(DWORD sessionId, std::wstring commandLine,
         return false;
     }
 
-    if (waitForExit) {
-        const DWORD wait = WaitForSingleObject(process.hProcess, confirmationTimeoutMs);
+    if (deadline) {
+        const DWORD wait = WaitForSingleObject(process.hProcess, remainingMs(deadline, GetTickCount64()));
         DWORD code = static_cast<DWORD>(AuthUIResult::Deny);
         const bool completed = wait == WAIT_OBJECT_0 && GetExitCodeProcess(process.hProcess, &code);
         if (wait != WAIT_OBJECT_0) {
@@ -178,6 +178,7 @@ bool launchInSession(DWORD sessionId, std::wstring commandLine,
             WaitForSingleObject(process.hProcess, 1000);
         }
         if (exitCode) *exitCode = static_cast<DWORD>(explicitApproval(completed, code)
+            && remainingMs(deadline, GetTickCount64())
             ? AuthUIResult::Allow : AuthUIResult::Deny);
     }
 
@@ -191,9 +192,10 @@ bool launchInSession(DWORD sessionId, std::wstring commandLine,
 int confirm(const AutoSudoRequest& context, AuthUIType type, const callerid::CallerInfo* caller)
 {
     LOGT_LOCAL("authui::confirm");
+    const auto deadline = GetTickCount64() + confirmationTimeoutMs;
 
     std::wstring commandLine = quoteArgument((platform::executable_dir() / L"AuthUI.exe").wstring())
-        + L" --confirm-v2 " + authUITypeName(type)
+        + L" --confirm-v3 " + std::to_wstring(deadline) + L" " + authUITypeName(type)
         + L" " + levelName(context.requestedPermissionLevel)
         + L" " + quoteArgument(context.executableFullPath)
         + L" " + quoteArgument(caller ? describeCaller(*caller) : L"未知")
@@ -203,7 +205,7 @@ int confirm(const AutoSudoRequest& context, AuthUIType type, const callerid::Cal
         commandLine += L" " + quoteArgument(argument);
 
     DWORD exitCode = static_cast<DWORD>(AuthUIResult::Deny);
-    if (!launchInSession(context.targetSessionId, commandLine, true, &exitCode)) {
+    if (!launchInSession(context.targetSessionId, commandLine, deadline, &exitCode)) {
         return static_cast<int>(AuthUIResult::Deny);
     }
 
@@ -235,7 +237,7 @@ bool notify(DWORD sessionId, const std::wstring& title, const std::wstring& body
 
     logt.debug() << "Notification command: " << commandLine;
 
-    return launchInSession(sessionId, commandLine, false, nullptr);
+    return launchInSession(sessionId, commandLine, 0, nullptr);
 }
 
 bool notifyAutoApproved(const std::wstring& executable, PermissionLevel level,

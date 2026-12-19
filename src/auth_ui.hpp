@@ -31,10 +31,21 @@ inline const wchar_t* permissionLabel(std::wstring_view level)
 // Neither an ordinary successful exit nor a legacy response grants approval.
 enum class AuthUIResult : int { Deny = 1, Allow = 0x4153 };
 
+namespace authui {
+inline constexpr unsigned long confirmationTimeoutMs = 10000;
+
+// Both processes use the same GetTickCount64 time base.
+constexpr unsigned long remainingMs(unsigned long long deadline, unsigned long long now) {
+    return deadline > now && deadline - now <= confirmationTimeoutMs
+        ? static_cast<unsigned long>(deadline - now) : 0;
+}
+}
+
 struct ApprovalPrompt {
     AuthUIType reason;
     std::wstring level, target, caller, directory;
     std::vector<std::wstring> arguments;
+    unsigned long long deadline = 0;
 };
 
 constexpr bool explicitApproval(bool completed, unsigned long code) {

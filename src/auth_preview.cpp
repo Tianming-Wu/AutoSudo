@@ -1,4 +1,5 @@
 #include "auth_ui.hpp"
+#include <windows.h>
 #include <micula/theme.h>
 
 int previewApproval(std::wstring_view scenario, std::wstring_view theme) {
@@ -12,6 +13,7 @@ int previewApproval(std::wstring_view scenario, std::wstring_view theme) {
     else if (scenario == L"system") sample.level = L"SYSTEM";
     else if (scenario == L"insufficient-level") sample.reason = InsufficientLevel;
     else if (scenario != L"normal") return static_cast<int>(AuthUIResult::Deny);
+    sample.deadline = GetTickCount64() + authui::confirmationTimeoutMs;
     showApproval(sample, true);
     return static_cast<int>(AuthUIResult::Deny);
 }

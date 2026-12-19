@@ -88,11 +88,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) try {
     if (mode == L"--preview" && (argc == 3 || argc == 4))
         return previewApproval(argv[2], argc == 4 ? argv[3] : L"");
 #endif
-    if (mode != L"--confirm-v2" || argc < 7 || !hasAdminToken()) return deny;
-    ApprovalPrompt prompt{getType(argv[2]), argv[3], argv[4], argv[5], argv[6], {}};
+    if (mode != L"--confirm-v3" || argc < 8 || !hasAdminToken()) return deny;
+    const std::wstring ticks(argv[2]);
+    if (ticks.empty() || ticks.find_first_not_of(L"0123456789") != std::wstring::npos) return deny;
+    const auto deadline = std::stoull(ticks);
+    if (!authui::remainingMs(deadline, GetTickCount64())) return deny;
+    ApprovalPrompt prompt{getType(argv[3]), argv[4], argv[5], argv[6], argv[7], {}, deadline};
     if (prompt.reason == InvalidRequest || prompt.target.empty() ||
         (prompt.level != L"USER" && prompt.level != L"ADMIN" && prompt.level != L"SYSTEM")) return deny;
-    prompt.arguments.assign(argv + 7, argv + argc);
+    prompt.arguments.assign(argv + 8, argv + argc);
     return static_cast<int>(showApproval(prompt));
 } catch (...) {
     return static_cast<int>(AuthUIResult::Deny);

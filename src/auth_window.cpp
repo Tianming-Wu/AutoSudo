@@ -18,6 +18,13 @@ std::wstring display(std::wstring_view value) {
     return out;
 }
 
+struct Countdown final : Label {
+    Countdown() : Label(L"", TextRole::Caption) { secondary = true; }
+    micula::Want Measure(const Room& room) const override {
+        return {Axis::Fixed(116), Axis::Fixed(room.spec->controlH)};
+    }
+};
+
 struct ActionButton final : Button {
     using Button::Button;
     micula::Want Measure(const Room& room) const override {
@@ -65,6 +72,21 @@ struct ApprovalWindow final : Window {
     bool failed = false;
     AuthUIResult answer = AuthUIResult::Deny;
     Button* deny = nullptr;
+    Countdown* countdown = nullptr;
+    static constexpr UINT_PTR timerId = 0x4153;
+    ULONGLONG deadline = 0;
+
+    bool updateCountdown() {
+        const auto seconds = (authui::remainingMs(deadline, GetTickCount64()) + 999) / 1000;
+        if (!seconds) return false;
+        countdown->SetText(std::to_wstring(seconds) + L" 秒后自动拒绝");
+        return true;
+    }
+    bool OnAppMessage(UINT msg, WPARAM wp, LPARAM) override {
+        if (msg != WM_TIMER || wp != timerId) return false;
+        if (!updateCountdown()) finish(AuthUIResult::Deny);
+        return true;
+    }
 
     const wchar_t* ClassName() const override { return L"AutoSudo.Approval"; }
     const wchar_t* Title() const override {
@@ -74,7 +96,7 @@ struct ApprovalWindow final : Window {
     void finish(AuthUIResult result) {
         if (decided) return;
         decided = true;
-        answer = result;
+        answer = authui::remainingMs(deadline, GetTickCount64()) ? result : AuthUIResult::Deny;
         Close();
     }
     void OnCancel() override { finish(AuthUIResult::Deny); }
@@ -129,6 +151,8 @@ struct ApprovalWindow final : Window {
         auto row = new RowLayout();
         row->pad = 20;
         actions->SetLayout(row);
+        deadline = p.deadline;
+        countdown = actions->Add(new Countdown());
         actions->Add(new ActionButton(L"允许本次运行", ButtonStyle::Standard,
             [this] { finish(AuthUIResult::Allow); }));
         deny = actions->Add(new ActionButton(L"拒绝", ButtonStyle::Accent,
@@ -141,10 +165,18 @@ AuthUIResult showApproval(const ApprovalPrompt& prompt, bool preview) {
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return AuthUIResult::Deny;
     struct ComScope { ~ComScope() { CoUninitialize(); } } scope;
     ApprovalWindow window(preview);
+    window.SetCaptionButtons({{CaptionButtonRole::Close, true, {}, {}}});
     window.build(prompt);
+    if (!window.updateCountdown()) return AuthUIResult::Deny;
     const int height = prompt.reason == HashMismatch || prompt.level == L"SYSTEM" ? 428 : 360;
     if (!window.Create(580, height, true, nullptr) || window.failed) return AuthUIResult::Deny;
-    SetWindowPos(window.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    const auto style = GetWindowLongPtrW(window.hwnd, GWL_STYLE);
+    SetWindowLongPtrW(window.hwnd, GWL_STYLE, style & ~(WS_MINIMIZEBOX | WS_MAXIMIZEBOX));
+    if (!window.updateCountdown() || !SetTimer(window.hwnd, ApprovalWindow::timerId, 100, nullptr)) {
+        window.Close();
+        return AuthUIResult::Deny;
+    }
+    SetWindowPos(window.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
     window.SetFocusTo(window.deny);
     const int status = window.Run();
     if (preview || status != 0 || window.failed || !window.decided) return AuthUIResult::Deny;

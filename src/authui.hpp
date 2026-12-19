@@ -24,9 +24,6 @@
 
 namespace authui {
 
-/// How long a confirmation dialog is given before it counts as a refusal.
-inline constexpr unsigned long confirmationTimeoutMs = 10000;
-
 /// Ask the user, in the session the request came from. The result is one of AuthUIResult.
 ///
 /// `caller` is what the service read off the other end of the connection. It goes into the

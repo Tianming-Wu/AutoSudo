@@ -2,6 +2,11 @@
 #include "approval.hpp"
 #include "auth_ui.hpp"
 
+static_assert(authui::remainingMs(11000, 1000) == 10000);
+static_assert(authui::remainingMs(11000, 10999) == 1);
+static_assert(!authui::remainingMs(11000, 11000));
+static_assert(!authui::remainingMs(11000, 11001));
+static_assert(!authui::remainingMs(11001, 1000));
 static_assert(!explicitApproval(true, 0));
 static_assert(!explicitApproval(true, static_cast<unsigned long>(AuthUIResult::Deny)));
 static_assert(!explicitApproval(false, static_cast<unsigned long>(AuthUIResult::Allow)));
